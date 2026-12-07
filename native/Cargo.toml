@@ -1,0 +1,28 @@
+[package]
+name = "compress-pdf-native"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Native (Rust) PDF compression engine for compress-pdf"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fast_image_resize = "6.2.0"
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+jpeg-encoder = "0.7.1"
+lopdf = "0.48.0"
+napi = { version = "3.17.0", default-features = false, features = ["napi4"] }
+napi-derive = "3.8.0"
+rayon = "1.12.0"
+
+[build-dependencies]
+napi-build = "2.7.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,23 @@
+[package]
+name = "lopdf-compress"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+fast_image_resize = "6.2.0"
+flate2 = "1.1.11"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+jpeg-encoder = "0.7.1"
+lopdf = "0.48"
+memmap2 = "0.9.12"
+mimalloc = { version = "0.1.52", optional = true }
+rayon = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[features]
+mimalloc = ["dep:mimalloc"]
