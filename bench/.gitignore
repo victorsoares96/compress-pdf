@@ -1,0 +1,5 @@
+out/
+results.md
+lopdf-compress/target/
+lopdf-compress/Cargo.lock
+__pycache__/

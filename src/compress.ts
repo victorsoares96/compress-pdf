@@ -17,7 +17,9 @@ import {
   pdfaFlags,
 } from './pdfa';
 import { holdPdf, listSources } from './pdf-source';
+import { compressNative } from './native';
 import {
+  VALID_ENGINES,
   VALID_RESOLUTIONS,
   CompressPdfError,
   type Options,
@@ -55,6 +57,8 @@ const defaultOptions: Required<
     | 'setMetadata'
     | 'pdfa'
     | 'pages'
+    | 'engine'
+    | 'nativeMaxBytes'
   >
 > & { resolution: Resolution } = {
   compatibilityLevel: 1.4,
@@ -79,8 +83,12 @@ type ResolvedOptions = Required<
     | 'setMetadata'
     | 'pdfa'
     | 'pages'
+    | 'engine'
+    | 'nativeMaxBytes'
   >
 > & {
+  engine?: Options['engine'];
+  nativeMaxBytes?: number;
   gsModule: string;
   resolution: Resolution;
   signal?: AbortSignal;
@@ -443,6 +451,29 @@ async function compress(
 
   validateOptions(mergedOptions);
 
+  const engine = userOptions.engine ?? 'ghostscript';
+  if (!VALID_ENGINES.includes(engine)) {
+    throw new CompressPdfError(
+      `Invalid engine "${String(engine)}". Must be one of: ${VALID_ENGINES.join(', ')}`
+    );
+  }
+  if (engine !== 'ghostscript') {
+    const outcome = await compressNative({
+      inputs,
+      options: userOptions,
+      engine,
+      resolution: requestedResolution ?? defaultOptions.resolution,
+      imageQuality: mergedOptions.imageQuality,
+      startTime,
+    });
+    if (outcome.kind === 'done') return outcome.result;
+    // A stream already read by the native path comes back as bytes.
+    return compress(outcome.source ?? file, {
+      ...options,
+      engine: 'ghostscript',
+    });
+  }
+
   const {
     imageQuality,
     compatibilityLevel,
@@ -700,6 +731,7 @@ async function compress(
         compressionRatio,
         duration,
         output: userOutput,
+        engine: 'ghostscript',
       };
     }
 
@@ -720,6 +752,7 @@ async function compress(
       compressedSize: { value: compressedSize, enumerable: false },
       compressionRatio: { value: compressionRatio, enumerable: false },
       duration: { value: duration, enumerable: false },
+      engine: { value: 'ghostscript', enumerable: false },
     });
 
     return resultBuffer as Buffer & CompressResult;

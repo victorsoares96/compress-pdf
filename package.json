@@ -51,7 +51,8 @@
     "ci-postbuild": "npm pkg set scripts.postinstall=\"node scripts/install.js\"",
     "release": "npm run build && npm pkg set scripts.postinstall=\"node scripts/install.js\" && npm publish && npm pkg set scripts.postinstall=\"node scripts/install.js\"",
     "release-beta": "npm run build && npm pkg set scripts.postinstall=\"node scripts/install.js\" && npm publish --tag beta && npm pkg set scripts.postinstall=\"node scripts/install.js\"",
-    "release-local": "npm run build && npm pkg set scripts.postinstall=\"node scripts/install.js\" && npm link && npm pkg set scripts.postinstall=\"node scripts/install.js\" && echo [FINISH]: Run \"npm link compress-pdf\" to link the package to your project"
+    "release-local": "npm run build && npm pkg set scripts.postinstall=\"node scripts/install.js\" && npm link && npm pkg set scripts.postinstall=\"node scripts/install.js\" && echo [FINISH]: Run \"npm link compress-pdf\" to link the package to your project",
+    "native:build": "node scripts/build-native.js"
   },
   "publishConfig": {
     "access": "public"

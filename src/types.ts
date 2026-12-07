@@ -169,7 +169,32 @@ export type Options = {
    * The written order is the output order, including a backwards range such as `5-1`.
    */
   pages?: string;
+  /**
+   * Which engine compresses the PDF. Default is `ghostscript`.
+   *
+   * `auto` uses the native (Rust) engine when the options and the file allow
+   * it and falls back to Ghostscript otherwise: on `pdfa`, `pdfPassword`,
+   * `pages`, `targetSize`, metadata options, `compatibilityLevel`,
+   * `resolution` `auto` / `prepress` / `default`, more than one input, an
+   * input over `nativeMaxBytes`, no native binary for this platform, an
+   * encrypted file, or a file the native engine cannot read.
+   * `native` throws instead of falling back.
+   *
+   * The native engine is 10-90x faster on large files; Ghostscript can be
+   * smaller on vector-heavy files. See `bench/README.md`.
+   */
+  engine?: Engine;
+  /**
+   * Largest input, in bytes, the native engine takes in `auto` mode.
+   * Bigger files go to Ghostscript, whose memory use does not grow with the
+   * file. Default is 100 MiB.
+   */
+  nativeMaxBytes?: number;
 };
+
+export const VALID_ENGINES = ['ghostscript', 'auto', 'native'] as const;
+
+export type Engine = (typeof VALID_ENGINES)[number];
 
 /**
  * Options for an HTTP upload handler.
@@ -194,6 +219,8 @@ export type CompressResult = {
   compressionRatio: number;
   /** Time taken in milliseconds */
   duration: number;
+  /** Engine that produced the file. */
+  engine?: 'native' | 'ghostscript';
 };
 
 /**
