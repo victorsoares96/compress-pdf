@@ -5,8 +5,28 @@ on:
     types: [published]
 
 jobs:
+  # Fail in seconds, not after building for every platform.
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the release tag is the version in package.json
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: test "$TAG" = "v$(node -p 'require("./package.json").version')"
+
+      - name: Check the npm token
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          npm whoami
+
   native:
     name: Native
+    needs: check
     uses: ./.github/workflows/native.yml
 
   publish:
@@ -15,34 +35,27 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Use Node.js 24.x
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '26.x'
 
-      - name: Install dependencies
-        run: yarn --frozen-lockfile
-
-      - name: Build
-        run: yarn build
-
-      - name: Collect the native engine of every platform
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
-          pattern: native-*
-          path: native
-          merge-multiple: true
+          name: npm-package
 
-      - name: Check that no platform is missing
-        run: node scripts/check-binaries.js
-
+      # The same file that was installed and tested on every system.
       - id: publish
         uses: JS-DevTools/npm-publish@v4
         with:
           token: ${{ secrets.NPM_TOKEN }}
+          package: compress-pdf.tgz
+          tag: ${{ github.event.release.prerelease && 'beta' || 'latest' }}
 
-      - if: steps.publish.outputs.type != 'none'
+      # Nothing is published when the version is already on npm.
+      - name: Check that it was published
+        env:
+          TYPE: ${{ steps.publish.outputs.type }}
+          VERSION: ${{ steps.publish.outputs.version }}
         run: |
-          echo "Version changed: ${{ steps.publish.outputs.old-version }} => ${{ steps.publish.outputs.version }}"
+          echo "compress-pdf@$VERSION ($TYPE)"
+          test -n "$TYPE"

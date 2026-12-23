@@ -253,6 +253,7 @@ export const POST = compressPdf({ resolution: 'ebook' });
 - The whole PDF is held in memory. A call uses about 1.5 to 3 times the size of its input.
 - Lab, DeviceN, and JPEG 2000 images, and images with 2, 4, or 16 bits per sample, are kept as they are.
 - Aborting or timing out ends your wait. A file that is already being compressed keeps its thread until it ends.
+- A digital signature is not valid after compression, because the file changes.
 
 ### Environment variables
 
@@ -264,10 +265,10 @@ export const POST = compressPdf({ resolution: 'ebook' });
 
 ## Moving from Ghostscript
 
-Up to version 0.7.0 this package used Ghostscript. If you need it, stay on that version:
+Up to version 0.7.0 this package used Ghostscript. If you need it, install that version, which has the tag `legacy`:
 
 ```sh
-npm install compress-pdf@0.7.0
+npm install compress-pdf@legacy
 ```
 
 What changed:

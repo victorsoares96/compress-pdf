@@ -1,14 +1,18 @@
 name: Native Engine
 
-# Builds the Rust addon for every platform the package ships. Runs on pull
-# requests that touch it, and as the first step of a release.
+# Builds the Rust addon for every platform, puts them all in the npm package,
+# and installs that package on each system. Runs on pull requests that touch
+# any of it, and as the first step of a release, which publishes that package.
 on:
   workflow_call:
   pull_request:
     paths:
       - 'native/**'
-      - 'scripts/smoke-native.js'
+      - 'scripts/**'
+      - 'package.json'
+      - 'tsup.config.ts'
       - '.github/workflows/native.yml'
+      - '.github/workflows/publish.yml'
 
 permissions:
   contents: read
@@ -97,3 +101,74 @@ jobs:
           name: native-${{ matrix.name }}
           path: native/${{ env.ADDON }}
           if-no-files-found: error
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.x'
+
+      - name: Install dependencies
+        run: yarn --frozen-lockfile
+
+      - name: Build
+        run: yarn build
+
+      - name: Collect the native engine of every platform
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: native
+          merge-multiple: true
+
+      - name: Check that no platform is missing
+        run: node scripts/check-binaries.js
+
+      - name: Pack
+        run: |
+          npm pack
+          mv compress-pdf-*.tgz compress-pdf.tgz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: compress-pdf.tgz
+          if-no-files-found: error
+
+  install:
+    name: Install on ${{ matrix.runner }}
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-15
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20.x'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+
+      - name: Install and compress
+        shell: bash
+        run: sh scripts/test-package.sh compress-pdf.tgz
+
+      - name: Install and compress on Alpine
+        if: ${{ startsWith(matrix.runner, 'ubuntu') }}
+        run: docker run --rm -v "$PWD:/work" -w /work node:20-alpine sh scripts/test-package.sh compress-pdf.tgz

@@ -45,8 +45,6 @@
     "type-check": "tsc --pretty --noEmit --skipLibCheck --esModuleInterop --resolveJsonModule",
     "package": "npm run build && npm pack",
     "build": "tsup",
-    "release": "npm run build && npm publish",
-    "release-beta": "npm run build && npm publish --tag beta",
     "release-local": "npm run build && npm run native:build && npm link && echo [FINISH]: Run \"npm link compress-pdf\" to link the package to your project",
     "native:build": "node scripts/build-native.js",
     "prepublishOnly": "node scripts/check-binaries.js"
