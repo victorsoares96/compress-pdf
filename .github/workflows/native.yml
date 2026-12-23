@@ -64,6 +64,7 @@ jobs:
           - { name: darwin-arm64, runner: macos-15 }
           - { name: darwin-x64, runner: macos-15-intel }
           - { name: win32-x64, runner: windows-latest }
+          - { name: win32-arm64, runner: windows-11-arm }
     env:
       ADDON: compress-pdf-native.${{ matrix.name }}.node
     steps:

@@ -20,7 +20,7 @@ jobs:
       - name: Use Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: "26.x"
+          node-version: '26.x'
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
@@ -36,12 +36,7 @@ jobs:
           merge-multiple: true
 
       - name: Check that no platform is missing
-        run: |
-          ls -l native/*.node
-          test "$(ls native/*.node | wc -l)" -eq 7
-
-      - name: Post Build
-        run : yarn ci-postbuild
+        run: node scripts/check-binaries.js
 
       - id: publish
         uses: JS-DevTools/npm-publish@v4

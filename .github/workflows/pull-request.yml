@@ -9,7 +9,7 @@ on:
 
 jobs:
   validate:
-    name: "Validate"
+    name: 'Validate'
     runs-on: ubuntu-latest
 
     steps:
@@ -18,15 +18,10 @@ jobs:
       - name: Use Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: "26.x"
+          node-version: '26.x'
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
-
-      - name: Install apt dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ghostscript
 
       - name: Linting
         run: yarn lint

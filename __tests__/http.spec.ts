@@ -130,7 +130,7 @@ describe('http adapters', () => {
     expect(Buffer.compare(res.body as Buffer, Buffer.from('%PDF-out'))).toBe(0);
   });
 
-  it('rejects an empty Express body and output before Ghostscript', async () => {
+  it('rejects an empty Express body and output before compressing', async () => {
     const empty = expressPair();
     empty.req.body = Buffer.alloc(0);
     const emptyCode = await expressCompress()(empty.req, empty.res);
@@ -155,13 +155,13 @@ describe('http adapters', () => {
     expect(compressMock).not.toHaveBeenCalled();
   });
 
-  it('hides a non-error Ghostscript failure', async () => {
+  it('hides a failure that is not an Error', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     compressMock.mockRejectedValue('nope');
     await expressCompress()(req, res);
     expect(res.statusCode).toBe(500);
-    expect(res.body).toBe('Ghostscript failed to compress the PDF.');
+    expect(res.body).toBe('Failed to process the PDF.');
   });
 
   it('rejects an Express body larger than bodyLimit', async () => {
@@ -173,25 +173,25 @@ describe('http adapters', () => {
     expect(compressMock).not.toHaveBeenCalled();
   });
 
-  it('returns the Ghostscript message without a stack or a path', async () => {
+  it('returns the message without a stack or a path', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     const error = new CompressPdfError(
-      'Ghostscript was not found at "C:\\Program Files\\gs\\gswin64c.exe". Set COMPRESS_PDF_BIN_PATH to the Ghostscript binary, or install Ghostscript manually.'
+      'Could not load "C:\\Program Files\\app\\addon.node": broken'
     );
-    error.stack = 'ghostscript vanished\n    at secret-stack';
+    error.stack = 'addon vanished\n    at secret-stack';
     compressMock.mockRejectedValue(error);
 
     await expressCompress()(req, res);
 
     expect(res.statusCode).toBe(500);
-    expect(String(res.body)).toContain('COMPRESS_PDF_BIN_PATH');
-    expect(String(res.body)).not.toContain('gswin64c');
+    expect(String(res.body)).toContain('Could not load');
+    expect(String(res.body)).not.toContain('addon.node');
     expect(String(res.body)).not.toContain('secret-stack');
     expect(String(res.body)).not.toContain('C:\\');
   });
 
-  it('aborts Ghostscript when the Express response closes', async () => {
+  it('aborts the work when the Express response closes', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     compressMock.mockImplementation(async (_file, options) => {
@@ -206,7 +206,7 @@ describe('http adapters', () => {
     expect(res.body).toBeUndefined();
   });
 
-  it('aborts Ghostscript when a real HTTP client disconnects', async () => {
+  it('aborts the work when a real HTTP client disconnects', async () => {
     let releaseStarted: () => void = () => {};
     const started = new Promise<void>((resolve) => {
       releaseStarted = resolve;
@@ -321,12 +321,12 @@ describe('http adapters', () => {
     compressMock.mockImplementation(async (_file, options) => {
       user.abort();
       expect(options?.signal?.aborted).toBe(true);
-      throw new CompressPdfError('Ghostscript compression was aborted.');
+      throw new CompressPdfError('Compression was aborted.');
     });
 
     await expressCompress({ signal: user.signal })(req, res);
     expect(res.statusCode).toBe(500);
-    expect(res.body).toBe('Ghostscript compression was aborted.');
+    expect(res.body).toBe('Compression was aborted.');
   });
 
   it('ignores a response close after the PDF is sent', async () => {
@@ -342,7 +342,7 @@ describe('http adapters', () => {
     expect(Buffer.compare(res.body as Buffer, Buffer.from('%PDF-out'))).toBe(0);
   });
 
-  it('skips Ghostscript when the Express response is already closed', async () => {
+  it('skips the work when the Express response is already closed', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     res.destroyed = true;
@@ -507,7 +507,7 @@ describe('http adapters', () => {
     expect(fallback.body).toEqual(Buffer.from('pdf'));
   });
 
-  it('aborts Ghostscript when the Fastify response closes', async () => {
+  it('aborts the work when the Fastify response closes', async () => {
     const app = {
       hasContentTypeParser() {
         return true;
@@ -595,7 +595,7 @@ describe('http adapters', () => {
     );
   });
 
-  it('aborts Ghostscript when the Next.js request is aborted', async () => {
+  it('aborts the work when the Next.js request is aborted', async () => {
     const controller = new AbortController();
     compressMock.mockImplementation(async (_file, options) => {
       controller.abort();

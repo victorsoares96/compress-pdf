@@ -6,19 +6,15 @@ import path from 'path';
 import compress, { compressStream } from '@/compress';
 import split, { SPLIT_CONCURRENCY_MAX } from '@/split';
 import {
-  VALID_ENGINES,
   VALID_RESOLUTIONS,
-  type Engine,
   type Options,
   type PdfMetadata,
-  type PdfaLevel,
   type ResolutionSetting,
 } from './types';
-import { isPdfaLevel } from './pdfa';
 import { parsePages } from './pages';
 
 export const helpText = `
-compress-pdf - Compress PDF files using Ghostscript or a native engine
+compress-pdf - Compress PDF files
 
 Usage:
   npx compress-pdf --file <input> --output <output> [options]
@@ -35,12 +31,8 @@ Options:
   --pages <list>             Pages to keep, such as 1-3,5
   --concurrency <n>          Pages to compress at once when -o contains %d.
                              From 1 to 8. Default is the CPU count, capped at 4
-  --compatibilityLevel <n>   PDF compatibility level (default: 1.4)
-  --pdfa <level>             Write PDF/A in the same pass: 1b, 2b, or 3b
+  --compatibilityLevel <n>   PDF version of the output, 1.4 to 2.0 (default: as in the input)
   --imageQuality <n>         Image resolution/quality in DPI, 1-600 (default: 100)
-  --engine <name>            ghostscript | auto | native (default: ghostscript).
-                             auto uses the faster native engine when it can
-  --gsModule <path>          Custom Ghostscript binary path
   --pdfPassword <pass>       Password for protected PDFs.
                              Stored in shell history; prefer COMPRESS_PDF_PASSWORD
   --removePasswordAfterCompression
@@ -65,7 +57,6 @@ Examples:
   npx compress-pdf -f protected.pdf -o output.pdf --pdfPassword mypass
   npx compress-pdf -f input.pdf -o output.pdf --stripMetadata
   npx compress-pdf -f input.pdf -o output.pdf --title "Report" --author "Ada"
-  npx compress-pdf -f input.pdf -o output.pdf --pdfa 1b
   npx compress-pdf -f a.pdf -f b.pdf -o merged.pdf
   npx compress-pdf -f input.pdf -o page-%d.pdf --pages 1-3
   npx compress-pdf -f - -o compressed.pdf < input.pdf
@@ -111,10 +102,7 @@ const cliOptions = {
   output: { type: 'string', short: 'o' },
   resolution: { type: 'string', short: 'r' },
   compatibilityLevel: { type: 'string' },
-  pdfa: { type: 'string' },
   imageQuality: { type: 'string' },
-  engine: { type: 'string' },
-  gsModule: { type: 'string' },
   pdfPassword: { type: 'string' },
   removePasswordAfterCompression: { type: 'boolean', default: false },
   returnOriginalIfLarger: { type: 'boolean', default: false },
@@ -147,8 +135,6 @@ function isPdfFile(directory: string, name: string): boolean {
 
 function optionError(input: {
   resolution?: string;
-  pdfa?: string;
-  engine?: string;
   pagesText?: string;
 }): string | undefined {
   if (input.pagesText !== undefined) {
@@ -158,17 +144,6 @@ function optionError(input: {
       const message = error instanceof Error ? error.message : String(error);
       return `Error: ${message}\n\n${helpText}`;
     }
-  }
-
-  if (input.pdfa !== undefined && !isPdfaLevel(input.pdfa)) {
-    return `Error: Invalid pdfa "${input.pdfa}". Must be one of: 1b, 2b, 3b`;
-  }
-
-  if (
-    input.engine !== undefined &&
-    !VALID_ENGINES.includes(input.engine as Engine)
-  ) {
-    return `Error: Invalid engine "${input.engine}". Must be one of: ${VALID_ENGINES.join(', ')}`;
   }
 
   if (
@@ -187,10 +162,7 @@ function optionError(input: {
 function commandOptions(input: {
   resolution?: string;
   compatibilityLevel?: string;
-  pdfa?: string;
   imageQuality?: string;
-  engine?: string;
-  gsModule?: string;
   pdfPassword?: string;
   removePasswordAfterCompression: boolean;
   returnOriginalIfLarger: boolean;
@@ -207,9 +179,7 @@ function commandOptions(input: {
     compatibilityLevel: input.compatibilityLevel
       ? Number(input.compatibilityLevel)
       : undefined,
-    pdfa: input.pdfa as PdfaLevel | undefined,
     imageQuality: input.imageQuality ? Number(input.imageQuality) : undefined,
-    gsModule: input.gsModule,
     pdfPassword: input.pdfPassword,
     removePasswordAfterCompression: input.removePasswordAfterCompression,
     returnOriginalIfLarger: input.returnOriginalIfLarger,
@@ -218,7 +188,6 @@ function commandOptions(input: {
     sanitize: input.sanitize,
     setMetadata: input.setMetadata,
     ...(input.pagesText !== undefined ? { pages: input.pagesText } : {}),
-    ...(input.engine !== undefined ? { engine: input.engine as Engine } : {}),
   };
 }
 
@@ -263,7 +232,7 @@ async function runBatch(
 
   let failed = false;
   let index = 0;
-  // One Ghostscript run per file. A failure is reported and the rest continue.
+  // One file at a time. A failure is reported and the rest continue.
   /* eslint-disable no-await-in-loop */
   while (index < names.length) {
     const name = names[index];
@@ -295,7 +264,6 @@ async function startBatch(input: {
   files: string[];
   output?: string;
   resolution?: string;
-  pdfa?: string;
   pagesText?: string;
   options: Options;
 }): Promise<number> {
@@ -314,8 +282,6 @@ async function startBatch(input: {
 
   const invalid = optionError({
     resolution: input.resolution,
-    pdfa: input.pdfa,
-    engine: input.options.engine,
     pagesText: input.pagesText,
   });
   if (invalid) {
@@ -349,10 +315,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
   const output = getStringValue(values.output);
   const resolution = getStringValue(values.resolution);
   const compatibilityLevel = getStringValue(values.compatibilityLevel);
-  const pdfa = getStringValue(values.pdfa);
   const imageQuality = getStringValue(values.imageQuality);
-  const engine = getStringValue(values.engine);
-  const gsModule = getStringValue(values.gsModule);
   const targetSize = getStringValue(values.targetSize);
   const pagesText = getStringValue(values.pages);
   const concurrencyText = getStringValue(values.concurrency);
@@ -362,10 +325,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
   const options = commandOptions({
     resolution,
     compatibilityLevel,
-    pdfa,
     imageQuality,
-    engine,
-    gsModule,
     pdfPassword,
     removePasswordAfterCompression:
       values.removePasswordAfterCompression as boolean,
@@ -386,7 +346,6 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
       files,
       output,
       resolution,
-      pdfa,
       pagesText,
       options,
     });
@@ -413,7 +372,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
     return 1;
   }
 
-  const invalid = optionError({ resolution, pdfa, engine, pagesText });
+  const invalid = optionError({ resolution, pagesText });
   if (invalid) {
     console.error(invalid);
     return 1;

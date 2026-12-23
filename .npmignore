@@ -1,8 +1,3 @@
-# Exclude downloaded Ghostscript binaries from npm package
-# The binaries will be downloaded during postinstall
-bin/gs/*
-!bin/gs/.gitkeep
-
 # Development files
 __tests__/
 examples/

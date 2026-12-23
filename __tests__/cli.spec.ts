@@ -139,7 +139,6 @@ describe('runCli', () => {
         resolution: 'screen',
         compatibilityLevel: undefined,
         imageQuality: undefined,
-        gsModule: undefined,
         pdfPassword: undefined,
         removePasswordAfterCompression: false,
         returnOriginalIfLarger: false,
@@ -147,7 +146,6 @@ describe('runCli', () => {
         stripMetadata: false,
         sanitize: false,
         setMetadata: undefined,
-        pdfa: undefined,
         output: outp,
       });
       expect(logs.some((l) => l.includes('PDF compressed successfully'))).toBe(
@@ -181,8 +179,6 @@ describe('runCli', () => {
         '1.4',
         '--imageQuality',
         '144',
-        '--gsModule',
-        '/custom/gs',
         '--pdfPassword',
         'secret',
         '--removePasswordAfterCompression',
@@ -195,7 +191,6 @@ describe('runCli', () => {
         resolution: undefined,
         compatibilityLevel: 1.4,
         imageQuality: 144,
-        gsModule: '/custom/gs',
         pdfPassword: 'secret',
         removePasswordAfterCompression: true,
         returnOriginalIfLarger: true,
@@ -203,7 +198,6 @@ describe('runCli', () => {
         stripMetadata: false,
         sanitize: false,
         setMetadata: undefined,
-        pdfa: undefined,
         output: outp,
       });
     } finally {
@@ -276,12 +270,12 @@ describe('runCli', () => {
       `compress-cli-fail-out-${process.pid}.pdf`
     );
     fs.writeFileSync(pdf, '%PDF');
-    compressMock.mockRejectedValue(new Error('ghostscript vanished'));
+    compressMock.mockRejectedValue(new Error('disk vanished'));
 
     try {
       const code = await runCli(['--file', pdf, '--output', outp]);
       expect(code).toBe(1);
-      expect(errors.some((e) => e.includes('ghostscript vanished'))).toBe(true);
+      expect(errors.some((e) => e.includes('disk vanished'))).toBe(true);
       expect(fs.existsSync(outp)).toBe(false);
     } finally {
       fs.unlinkSync(pdf);
@@ -349,52 +343,6 @@ describe('runCli', () => {
     } finally {
       fs.unlinkSync(pdf);
       if (fs.existsSync(outp)) fs.unlinkSync(outp);
-    }
-  });
-
-  it('maps --pdfa into compress options', async () => {
-    const pdf = path.join(os.tmpdir(), `compress-cli-pdfa-${process.pid}.pdf`);
-    const outp = path.join(
-      os.tmpdir(),
-      `compress-cli-pdfa-out-${process.pid}.pdf`
-    );
-    fs.writeFileSync(pdf, '%PDF');
-    compressMock.mockResolvedValue(
-      stubFileResult(outp, Buffer.from('x'), false) as never
-    );
-
-    try {
-      const code = await runCli(['-f', pdf, '-o', outp, '--pdfa', '3b']);
-      expect(code).toBe(0);
-      expect(compressMock).toHaveBeenCalledWith(
-        pdf,
-        expect.objectContaining({ pdfa: '3b', output: outp })
-      );
-    } finally {
-      fs.unlinkSync(pdf);
-      if (fs.existsSync(outp)) fs.unlinkSync(outp);
-    }
-  });
-
-  it('exits 1 before compressing when pdfa is unknown', async () => {
-    const pdf = path.join(
-      os.tmpdir(),
-      `compress-cli-pdfa-bad-${process.pid}.pdf`
-    );
-    const outp = path.join(
-      os.tmpdir(),
-      `compress-cli-pdfa-bad-out-${process.pid}.pdf`
-    );
-    fs.writeFileSync(pdf, '%PDF');
-
-    try {
-      const code = await runCli(['-f', pdf, '-o', outp, '--pdfa', '1a']);
-      expect(code).toBe(1);
-      expect(compressMock).not.toHaveBeenCalled();
-      expect(errors.join('\n')).toContain('Invalid pdfa');
-      expect(fs.existsSync(outp)).toBe(false);
-    } finally {
-      fs.unlinkSync(pdf);
     }
   });
 
@@ -792,7 +740,7 @@ describe('runCli', () => {
     compressMock.mockImplementation(async (file, options) => {
       const name = path.basename(String(file));
       if (name === 'bad.pdf') {
-        throw new Error('ghostscript vanished');
+        throw new Error('disk vanished');
       }
       const outputPath = (options as { output?: string }).output;
       if (outputPath === undefined) {
@@ -837,7 +785,7 @@ describe('runCli', () => {
       expect(fs.existsSync(path.join(outDir, 'c.pdf'))).toBe(true);
       expect(fs.existsSync(path.join(outDir, 'bad.pdf'))).toBe(false);
       expect(errors.join('\n')).toContain('bad.pdf');
-      expect(errors.join('\n')).toContain('ghostscript vanished');
+      expect(errors.join('\n')).toContain('disk vanished');
       expect(logs.join('\n')).toContain('a.pdf');
       expect(logs.join('\n')).toContain('c.pdf');
     } finally {

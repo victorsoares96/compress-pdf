@@ -3,7 +3,7 @@ import type { Options, UploadOptions } from './types';
 
 const PDF_TYPE = 'application/pdf';
 const TEXT_TYPE = 'text/plain; charset=utf-8';
-const FAILURE = 'Ghostscript failed to compress the PDF.';
+const FAILURE = 'Failed to process the PDF.';
 
 export type HttpPdfResponse = {
   status: number;

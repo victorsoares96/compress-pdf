@@ -1,6 +1,6 @@
 # compress-pdf
 
-Compress PDF files with Ghostscript or a faster native engine. Requires Node.js 20 or newer.
+Compress, join and split PDF files. Fast, with nothing else to install. Requires Node.js 20 or newer.
 
 ## Installation
 
@@ -8,7 +8,11 @@ Compress PDF files with Ghostscript or a faster native engine. Requires Node.js 
 npm install compress-pdf
 ```
 
-The Ghostscript binary is downloaded during install.
+It works on Linux (x64 and arm64, glibc 2.31 or newer, or musl), macOS (x64 and arm64), and Windows (x64 and arm64). The engine is written in Rust and runs inside the Node process.
+
+The 618-page scan in `examples` goes from 20.7 MB to 8.0 MB in about 3 seconds on a desktop computer.
+
+Coming from 0.7 or older? See [Moving from Ghostscript](#moving-from-ghostscript).
 
 ## Usage
 
@@ -29,26 +33,22 @@ const result = await compress('input.pdf', {
 
 ## Options
 
-| Option                           | Description                                                                                                                       |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `resolution`                     | `screen`, `ebook`, `printer`, `prepress`, `default`, or `auto`. Default: `ebook`.                                                 |
-| `compatibilityLevel`             | PDF version from `1.0` to `2.0`. Default: `1.4`. With `pdfa`, an omitted level becomes `1.4` for `1b` and `1.7` for `2b` or `3b`. |
-| `pdfa`                           | `1b`, `2b`, or `3b`. Writes PDF/A in the same pass and converts color to RGB.                                                     |
-| `imageQuality`                   | Image DPI from `1` to `600`. Default: `100`.                                                                                      |
-| `engine`                         | `ghostscript`, `auto`, or `native`. Default: `ghostscript`. See [Native engine](#native-engine).                                  |
-| `nativeMaxBytes`                 | Largest input for the native engine in `auto`, in bytes. Default: 100 MiB.                                                        |
-| `gsModule`                       | Path to the Ghostscript binary.                                                                                                   |
-| `pdfPassword`                    | Password for a protected PDF.                                                                                                     |
-| `removePasswordAfterCompression` | Drop password protection from the output.                                                                                         |
-| `timeout`                        | How long to wait for Ghostscript, in milliseconds. Default: `120000`.                                                             |
-| `signal`                         | `AbortSignal` that cancels Ghostscript.                                                                                           |
-| `returnOriginalIfLarger`         | Keep the original PDF when the output is not smaller. Default: `false`.                                                           |
-| `output`                         | Path to write. The return value is metadata plus that absolute path.                                                              |
-| `targetSize`                     | Max size in bytes. Tries up to 6 milder settings and returns the smallest if none fit.                                            |
-| `stripMetadata`                  | Clear title, author, subject, keywords, and creator. Default: `false`.                                                            |
-| `setMetadata`                    | Set `title`, `author`, `subject`, and `keywords`.                                                                                 |
-| `sanitize`                       | Clear document info, including the extra metadata block. Links, forms, and annotations stay. Default: `false`.                    |
-| `pages`                          | Pages to keep, from 1, such as `1-3,5`.                                                                                           |
+| Option                           | Description                                                                                                                                          |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolution`                     | `screen`, `ebook`, `printer`, `prepress`, `default`, or `auto`. Default: `ebook`.                                                                    |
+| `compatibilityLevel`             | PDF version of the output, from `1.4` to `2.0`. Default: the version of the input, at least `1.5`.                                                   |
+| `imageQuality`                   | Image DPI from `1` to `600`. Default: `100`. Black and white scans keep twice that, so text stays readable.                                          |
+| `pdfPassword`                    | Password for a protected PDF.                                                                                                                        |
+| `removePasswordAfterCompression` | Drop password protection from the output. Otherwise it is protected with `pdfPassword`: AES-256, or AES-128 with a `compatibilityLevel` under `1.7`. |
+| `timeout`                        | How long to wait, in milliseconds. Default: `120000`. `0` means no limit.                                                                            |
+| `signal`                         | `AbortSignal` that stops the wait.                                                                                                                   |
+| `returnOriginalIfLarger`         | Keep the original PDF when the output is not smaller. Default: `false`.                                                                              |
+| `output`                         | Path to write. The return value is metadata plus that absolute path.                                                                                 |
+| `targetSize`                     | Max size in bytes. Tries up to 6 milder settings and returns the smallest if none fit.                                                               |
+| `stripMetadata`                  | Clear title, author, subject, keywords, and creator. Default: `false`.                                                                               |
+| `setMetadata`                    | Set `title`, `author`, `subject`, and `keywords`.                                                                                                    |
+| `sanitize`                       | Clear all document info, including producer, dates, and XMP metadata. Links, forms, and annotations stay. Default: `false`.                          |
+| `pages`                          | Pages to keep, from 1, such as `1-3,5`.                                                                                                              |
 
 ## Recipes
 
@@ -70,7 +70,7 @@ await compress('scan.pdf', {
 - `vector`: fonts and no images. `auto` uses `printer`.
 - `mixed`: everything else. `auto` uses `ebook`.
 - `estimatedGain` is `0.6`, `0.3`, or `0.1`: a guess, not a measurement.
-- `auto` is never sent to Ghostscript. With `targetSize`, the search starts at that preset. Omitting `resolution` still uses `ebook`.
+- With `targetSize`, the search starts at the preset `auto` picked. Omitting `resolution` still uses `ebook`.
 
 ### Merge files
 
@@ -80,7 +80,7 @@ Several PDFs are joined in order into one `output`.
 await compress(['a.pdf', 'b.pdf'], { output: 'merged.pdf' });
 ```
 
-`pages`, `resolution: 'auto'`, and `returnOriginalIfLarger` need a single PDF. One password is used for every file.
+`pages`, `resolution: 'auto'`, and `returnOriginalIfLarger` need a single PDF. One password is used for every file. Bookmarks, links, forms, and attachments are kept. Accessibility tags and page labels are not.
 
 ### Keep pages
 
@@ -93,7 +93,7 @@ await compress('input.pdf', {
 });
 ```
 
-`5-1` stays backwards. A page past the end is rejected.
+`5-1` stays backwards. A page past the end is rejected. Bookmarks, accessibility tags, and page labels are dropped.
 
 ### Split
 
@@ -108,7 +108,7 @@ const parts = await split('input.pdf', {
 });
 ```
 
-`%d` becomes the source page number. A repeated page is rejected. If one page fails, the others stop and every file from this split is removed. A delete that is still busy is tried once more.
+`%d` becomes the source page number. A repeated page is rejected. If one page fails, the others stop and every file from this split is removed.
 
 ### Fit a size
 
@@ -135,7 +135,7 @@ await compress('input.pdf', {
 });
 ```
 
-Ghostscript still writes its own producer and dates. With `stripMetadata` or `sanitize`, a field omitted from `setMetadata` is cleared. `sanitize` also clears the extra metadata block. Links, forms, and annotations stay.
+Producer and dates stay, unless you use `sanitize`. With `stripMetadata` or `sanitize`, a field omitted from `setMetadata` is cleared.
 
 ### Return a Buffer
 
@@ -162,12 +162,13 @@ import { compressStream } from 'compress-pdf';
 const stream = await compressStream(createReadStream('input.pdf'));
 ```
 
-The input is read to the end and stored in a temporary file before Ghostscript runs. `compressStream` starts only after Ghostscript finishes, rejects `output`, and deletes that file when the stream closes. With `returnOriginalIfLarger`, the stream can carry the original bytes. `split` reads a stream once and reuses that file for every page.
+The input is read to the end, and the stream starts only after compression ends. `compressStream` rejects `output`. With `returnOriginalIfLarger`, the stream can carry the original bytes.
 
 ## Errors
 
 - Failures throw `CompressPdfError`.
-- If the binary cannot be found, the message tells you to set `COMPRESS_PDF_BIN_PATH` or install Ghostscript manually.
+- A damaged PDF is repaired when all of it is there. If a part is missing, it is rejected, so no page is lost without notice.
+- A missing or wrong password is an error.
 - `NaN` is rejected for `imageQuality` and `compatibilityLevel`.
 - An empty byte view or an empty stream is rejected.
 
@@ -185,11 +186,8 @@ Options:
   -r, --resolution <preset>     screen | ebook | printer | prepress | default | auto (default: ebook)
   --pages <list>                Pages to keep, such as 1-3,5
   --concurrency <n>             Pages at once when -o contains %d (1-8, default: CPU count, max 4)
-  --compatibilityLevel <n>      PDF compatibility level (default: 1.4)
-  --pdfa <level>                Write PDF/A in the same pass: 1b, 2b, or 3b
+  --compatibilityLevel <n>      PDF version, 1.4 to 2.0 (default: as in the input)
   --imageQuality <n>            Image resolution in DPI, 1-600 (default: 100)
-  --engine <name>               ghostscript | auto | native (default: ghostscript)
-  --gsModule <path>             Ghostscript binary, for example /usr/bin/gs
   --pdfPassword <pass>          Password for a protected PDF. Prefer COMPRESS_PDF_PASSWORD
   --removePasswordAfterCompression
   --returnOriginalIfLarger      Keep the original PDF when compression is not smaller
@@ -214,7 +212,7 @@ Options:
 Express, Fastify, and Next.js each have a handler. Install only the framework the app already uses. Importing `compress-pdf` does not load them.
 
 - The request body is the PDF (`Content-Type: application/pdf`). The response is the compressed PDF, with `X-Original-Size`, `X-Compressed-Size`, and `X-Compression-Ratio`.
-- `output` is rejected. Cancelling the request aborts Ghostscript. A Ghostscript error returns 500 with the message, without a stack or a filesystem path.
+- `output` is rejected. Cancelling the request stops the wait. An error returns 500 with the message, without a stack or a filesystem path.
 - Express uses the limit on `express.raw`. Fastify uses the route `bodyLimit`, or the limit passed to `Fastify()` when the route omits it. Next.js reads at most `bodyLimit` bytes and returns 413 past that. The Next.js default is 20 MiB.
 - Fastify registers an `application/pdf` parser when the app does not already have one. Another route in that app still receives 415 for `application/pdf`.
 - The Next.js handler is for the App Router. `output` is rejected before the body is read.
@@ -250,93 +248,36 @@ import { compressPdf } from 'compress-pdf/next';
 export const POST = compressPdf({ resolution: 'ebook' });
 ```
 
-## Native engine
+## Limits
 
-A second engine, written in Rust, runs inside the Node process and needs no Ghostscript.
-
-```ts
-await compress('input.pdf', { engine: 'auto' });
-```
-
-- `auto` uses it when it can, and Ghostscript otherwise.
-- `native` never uses Ghostscript and throws when it would be needed.
-
-The package has it for Linux (x64 and arm64, glibc 2.31 or newer, or musl), macOS (x64 and arm64), and Windows (x64).
-
-On the 618-page scan in `examples`, it takes 3 seconds and writes 8.0 MB. Ghostscript takes 35 seconds and writes 8.1 MB.
-
-Ghostscript is still needed for:
-
-- `pdfa`.
-- A `compatibilityLevel` under 1.4, or older than the features the file uses.
-- `prepress` when a font is not in the file.
-- Damaged files.
-
-What is different in the output:
-
-- The PDF version stays as it is, 1.5 at least, unless you set `compatibilityLevel`.
-- Producer and dates stay, except with `sanitize`.
-- A kept password uses AES-256, or AES-128 when `compatibilityLevel` is under 1.7.
-- Black and white scans keep twice the DPI of `imageQuality`, so text stays readable.
-- CMYK, indexed, and JPEG 2000 images are not recompressed.
-- Joined files, or a list of `pages`, lose accessibility tags and page labels. A list of `pages` also loses bookmarks.
-
-| Variable                        | Effect                                                               |
-| ------------------------------- | -------------------------------------------------------------------- |
-| `COMPRESS_PDF_NATIVE_PATH`      | Path to a `.node` file to use instead.                               |
-| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by native compressions running at once. Default: 1024. |
-
-## Ghostscript
-
-`npm install` downloads a Ghostscript binary for your operating system and extracts it to `bin/gs`.
+- The whole PDF is held in memory. A call uses about 1.5 to 3 times the size of its input.
+- Lab, DeviceN, and JPEG 2000 images, and images with 2, 4, or 16 bits per sample, are kept as they are.
+- Aborting or timing out ends your wait. A file that is already being compressed keeps its thread until it ends.
 
 ### Environment variables
 
-| Variable                     | Effect                                                                                                                                                       |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `COMPRESS_PDF_SKIP_DOWNLOAD` | Set to `true` to skip the binary download during install.                                                                                                    |
-| `COMPRESS_PDF_BIN_PATH`      | Path to a Ghostscript binary to use instead.                                                                                                                 |
-| `COMPRESS_PDF_PASSWORD`      | PDF password when `pdfPassword` or `--pdfPassword` is omitted. The flag is stored in shell history, so prefer this variable. If both are set, the flag wins. |
+| Variable                        | Effect                                                                                                                                                       |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `COMPRESS_PDF_PASSWORD`         | PDF password when `--pdfPassword` is omitted from the command. The flag is stored in shell history, so prefer this variable. If both are set, the flag wins. |
+| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by the compressions running at once. The others wait. Default: `1024`.                                                                         |
+| `COMPRESS_PDF_NATIVE_PATH`      | Path to a `.node` file to use instead of the one in the package.                                                                                             |
 
-### Manual installation
+## Moving from Ghostscript
 
-Install Ghostscript yourself and point `COMPRESS_PDF_BIN_PATH` at the `gs` binary.
-
-**Ubuntu**
+Up to version 0.7.0 this package used Ghostscript. If you need it, stay on that version:
 
 ```sh
-sudo apt-get install ghostscript -y
+npm install compress-pdf@0.7.0
 ```
 
-**macOS**
+What changed:
 
-```sh
-brew install ghostscript
-```
-
-**Windows (Chocolatey)**
-
-```sh
-choco install ghostscript
-```
-
-or [download](https://ghostscript.com/releases/gsdnld.html) the Ghostscript `.exe` installer.
-
-### Docker
-
-The package install downloads the binary. A Node image does not need a Ghostscript package:
-
-```dockerfile
-RUN npm install compress-pdf
-```
-
-To use the system binary instead:
-
-```dockerfile
-RUN apt-get update && apt-get install -y ghostscript
-ENV COMPRESS_PDF_SKIP_DOWNLOAD=true
-RUN npm install compress-pdf
-```
+- `gsModule` and `getBinPath` are gone, and so are `COMPRESS_PDF_BIN_PATH` and `COMPRESS_PDF_SKIP_DOWNLOAD`. Remove them. Nothing is downloaded during install.
+- `pdfa` is gone. Passing it is an error, because the result would not be PDF/A.
+- `compatibilityLevel` starts at `1.4`, and the version of the input is kept by default. It was `1.4` by default.
+- Fonts that are not in the PDF are not added to it.
+- Text and drawings are not rewritten, so a PDF with few images can come out larger than with Ghostscript.
+- Error messages are different.
 
 Scripts are in the [examples folder](https://github.com/victorsoares96/compress-pdf/tree/master/examples).
 

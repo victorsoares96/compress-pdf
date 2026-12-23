@@ -12,7 +12,7 @@ function pageNumber(text: string): number {
 }
 
 /**
- * Turn a page list into Ghostscript's PageList form.
+ * Turn a page list into its canonical form.
  * Pages are numbered from 1. `5-1` stays backwards.
  */
 export function parsePages(value: unknown): string {
