@@ -4,10 +4,13 @@ import path from 'path';
 import { Readable } from 'stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import compress from '../src/compress';
+import { CompressPdfError } from '../src/types';
 import {
+  loadNativeBinding,
   type NativeBinding,
   nativeBindingName,
   nativeBlocker,
+  nativeSemaphore,
   resetNativeSemaphoreForTests,
   setNativeBindingForTests,
 } from '../src/native';
@@ -39,7 +42,8 @@ function fakeBinding(
     compress: vi.fn(
       impl ??
         (async () => ({
-          data: NATIVE_OUT,
+          // A new Buffer each time: compress() adds properties to it.
+          data: Buffer.from(NATIVE_OUT),
           stats: {
             byteDeduped: 0,
             pixelDeduped: 0,
@@ -278,6 +282,129 @@ describe('engine option', () => {
       compress(pdf, { gsModule: gs, engine: 'native', timeout: 20 })
     ).rejects.toThrow(/timed out after 20 ms/);
   });
+
+  describe('limits and cancellation', () => {
+    const never = (): Promise<never> => new Promise(() => {});
+
+    it.each([NaN, 0, -1, Infinity])(
+      'rejects nativeMaxBytes %s',
+      async (nativeMaxBytes) => {
+        const { pdf, gs } = setup();
+        await expect(
+          compress(pdf, { gsModule: gs, engine: 'auto', nativeMaxBytes })
+        ).rejects.toThrow(/nativeMaxBytes must be a positive number/);
+      }
+    );
+
+    it('applies the default timeout when none is given', async () => {
+      const { input } = setup();
+      setNativeBindingForTests(fakeBinding(never));
+      vi.useFakeTimers();
+      try {
+        const run = expect(
+          compress(input, { engine: 'native' })
+        ).rejects.toThrow(/timed out after 120000 ms/);
+        await vi.advanceTimersByTimeAsync(120_000);
+        await run;
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('times out while waiting for memory, before reading the file', async () => {
+      const { pdf } = setup();
+      const binding = fakeBinding();
+      setNativeBindingForTests(binding);
+      const pool = nativeSemaphore();
+      const release = await pool.acquire(pool.capacity);
+      const readFile = vi.spyOn(fs.promises, 'readFile');
+      try {
+        await expect(
+          compress(pdf, { engine: 'native', timeout: 30 })
+        ).rejects.toThrow(/timed out after 30 ms/);
+        expect(readFile).not.toHaveBeenCalled();
+        expect(pool.pending).toBe(0);
+      } finally {
+        readFile.mockRestore();
+        release();
+      }
+      expect(binding.compress).not.toHaveBeenCalled();
+    });
+
+    it.each(['before', 'while waiting', 'while running'])(
+      'reports an abort %s as a CompressPdfError',
+      async (moment) => {
+        const { pdf } = setup();
+        const binding = fakeBinding(never);
+        setNativeBindingForTests(binding);
+        const pool = nativeSemaphore();
+        const release =
+          moment === 'while waiting'
+            ? await pool.acquire(pool.capacity)
+            : undefined;
+        const controller = new AbortController();
+        if (moment === 'before') controller.abort();
+
+        const run = compress(pdf, {
+          engine: 'auto',
+          signal: controller.signal,
+        }).catch((error: unknown) => error);
+        if (moment === 'while waiting') {
+          await vi.waitFor(() => expect(pool.pending).toBe(1));
+        }
+        if (moment === 'while running') {
+          await vi.waitFor(() => expect(binding.compress).toHaveBeenCalled());
+        }
+        controller.abort();
+
+        const error = await run;
+        expect(error).toBeInstanceOf(CompressPdfError);
+        expect((error as Error).message).toMatch(/aborted/);
+        release?.();
+      }
+    );
+
+    it('gives the memory back when the addon throws synchronously', async () => {
+      const { pdf } = setup();
+      setNativeBindingForTests(
+        fakeBinding(() => {
+          throw new Error('Value is not an AbortSignal');
+        })
+      );
+
+      await expect(compress(pdf, { engine: 'native' })).rejects.toBeInstanceOf(
+        CompressPdfError
+      );
+      expect(nativeSemaphore().inUse).toBe(0);
+    });
+
+    it('never hands the signal of the caller to the addon', async () => {
+      const { pdf } = setup();
+      const binding = fakeBinding();
+      setNativeBindingForTests(binding);
+      const { signal } = new AbortController();
+      const onabort = vi.fn();
+      signal.onabort = onabort;
+
+      await compress(pdf, { engine: 'native', signal });
+
+      expect(binding.compress.mock.calls[0]).toHaveLength(2);
+      expect(signal.onabort).toBe(onabort);
+    });
+
+    it('detects the libc only once', () => {
+      const platform = vi.spyOn(os, 'platform').mockReturnValue('linux');
+      const getReport = vi.spyOn(process.report, 'getReport');
+      try {
+        nativeBindingName();
+        nativeBindingName();
+        expect(getReport.mock.calls.length).toBeLessThanOrEqual(1);
+      } finally {
+        platform.mockRestore();
+        getReport.mockRestore();
+      }
+    });
+  });
 });
 
 const realBinary = path.resolve(__dirname, '..', 'native', nativeBindingName());
@@ -316,5 +443,20 @@ describe.skipIf(!fs.existsSync(realBinary))('real native binary', () => {
       gsModule: writeFakeGs(dir, GS_OUT),
     });
     expect(result.engine).toBe('ghostscript');
+  });
+
+  it('leaves the thread pool of Node free while it works', async () => {
+    const example = path.resolve(__dirname, '../examples/A17_FlightPlan.pdf');
+    const bytes = fs.readFileSync(example);
+    const binding = loadNativeBinding();
+    // As many jobs as the pool has threads. If they ran there, the file
+    // lookup could only finish after one of them.
+    const jobs = Array.from({ length: 4 }, () =>
+      binding!.compress(bytes, { dpi: 100, quality: 60 }).then(() => 'job')
+    );
+    const lookup = fs.promises.stat(example).then(() => 'lookup');
+
+    expect(await Promise.race([...jobs, lookup])).toBe('lookup');
+    await Promise.all(jobs);
   });
 });

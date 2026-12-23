@@ -172,6 +172,15 @@ function validateOptions(opts: ResolvedOptions): void {
     }
   }
 
+  if (
+    opts.nativeMaxBytes !== undefined &&
+    !(Number.isFinite(opts.nativeMaxBytes) && opts.nativeMaxBytes > 0)
+  ) {
+    throw new CompressPdfError(
+      `nativeMaxBytes must be a positive number of bytes, got ${opts.nativeMaxBytes}`
+    );
+  }
+
   assertMetadata(opts.setMetadata);
 }
 
@@ -464,6 +473,7 @@ async function compress(
       engine,
       resolution: requestedResolution ?? defaultOptions.resolution,
       imageQuality: mergedOptions.imageQuality,
+      timeout: mergedOptions.timeout,
       startTime,
     });
     if (outcome.kind === 'done') return outcome.result;

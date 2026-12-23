@@ -6,30 +6,59 @@
 //!   2. Placement scan (CTM walk) to learn the drawn size of each image.
 //!   3. Pixel dedupe: images with the same pixels collapse to one object.
 //!   4. Downsample to `dpi` at placed size when over 1.5x the target.
-//!   5. Re-encode as JPEG; keep only if smaller.
+//!      Images whose drawn size is not fully known keep their resolution.
+//!   5. Re-encode: JPEG for photos, Flate for flat art and soft masks; keep
+//!      only if smaller.
 //!   6. Re-deflate other streams at level 9, prune, write object streams.
 //!
 //! Not handled (the JS layer routes these to Ghostscript): CMYK/Indexed/Lab,
 //! JBIG2/CCITT/JPX, image masks, /Decode arrays, non-8-bit images, encryption.
+//! Damaged files and files past the work limits below are refused with an
+//! error, so the caller can use Ghostscript instead.
 
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
-    io::Write,
-    sync::{Condvar, Mutex},
+    io::{Cursor, Read, Write},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Condvar, Mutex,
+    },
 };
 
 use fast_image_resize as fr;
-use flate2::{write::ZlibEncoder, Compression};
-use image::ImageFormat;
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use image::{ImageFormat, ImageReader};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use lopdf::{Dictionary, Document, Object, ObjectId, SaveOptions, Stream};
+use lopdf::{
+    xref::{XrefEntry, XrefRecovery},
+    DecompressError, Dictionary, Document, LoadOptions, Object, ObjectId, SaveOptions, Stream,
+};
 use rayon::prelude::*;
 
-const A4_LONG_SIDE_IN: f32 = 11.69;
 const MIN_PIXELS: u64 = 64 * 64;
 const DOWNSAMPLE_THRESHOLD: f32 = 1.5;
-const MAX_FORM_DEPTH: u8 = 8;
+const MAX_FORM_DEPTH: usize = 8;
+
+const MIB: u64 = 1024 * 1024;
+/// Largest decoded object or cross-reference stream.
+const MAX_OBJECT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Largest decoded image; the `image` crate has the same limit for JPEG.
+const MAX_IMAGE_BYTES: u64 = 512 * MIB;
+/// Largest decoded content stream (page or form).
+const MAX_CONTENT_BYTES: u64 = 256 * MIB;
+/// Decoded content held at once by the placement scan, over all threads.
+const MAX_LIVE_CONTENT_BYTES: u64 = 512 * MIB;
+/// Content scanned per document. A form counts each time it is drawn, so
+/// nested forms cannot multiply into endless work.
+const MAX_SCANNED_BYTES: u64 = 2048 * MIB;
+/// Charged per scanned stream, so tiny forms are bounded too.
+const MIN_SCAN_CHARGE: u64 = 1024;
+/// Decoded bytes re-deflated per stream and per document.
+const MAX_DEFLATE_STREAM_BYTES: u64 = 512 * MIB;
+const MAX_DEFLATE_TOTAL_BYTES: u64 = 4096 * MIB;
+/// From this quality on, JPEGs keep full chroma, like Ghostscript's /printer.
+const FULL_CHROMA_QUALITY: u8 = 75;
 
 type Matrix = [f32; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -45,12 +74,6 @@ pub struct Options {
     pub mem_budget: u64,
     /// false = lossless only (dedupe + deflate + object streams).
     pub images: bool,
-}
-
-impl Options {
-    fn max_px(&self) -> u32 {
-        (self.dpi * A4_LONG_SIDE_IN).round() as u32
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +105,9 @@ struct Job<'a> {
     stream: &'a Stream,
     /// Dict entries that change how the pixels are shown (ColorSpace, SMask,
     /// Interpolate...). Two images dedupe only if these match too.
-    semantics: String,
+    semantics: Vec<u8>,
+    /// Used as the /SMask of another image: must stay lossless.
+    soft_mask: bool,
 }
 
 impl Job<'_> {
@@ -98,6 +123,7 @@ struct Encoded {
     width: u32,
     height: u32,
     bytes: Vec<u8>,
+    filter: &'static [u8],
 }
 
 /// Counting semaphore over bytes of decoded pixels held at once.
@@ -167,6 +193,61 @@ fn is_image(doc: &Document, stream: &Stream) -> bool {
     name(doc, &stream.dict, b"Subtype") == Some(b"Image")
 }
 
+/// Exact, unambiguous bytes of an object, for comparing objects. lopdf's
+/// `Debug` output is lossy: it replaces bytes that are not valid UTF-8.
+fn write_exact(obj: &Object, out: &mut Vec<u8>) {
+    fn bytes(tag: u8, data: &[u8], out: &mut Vec<u8>) {
+        out.push(tag);
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    match obj {
+        Object::Null => out.push(b'0'),
+        Object::Boolean(v) => out.extend_from_slice(&[b'b', u8::from(*v)]),
+        Object::Integer(v) => {
+            out.push(b'i');
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Object::Real(v) => {
+            out.push(b'r');
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Object::Name(v) => bytes(b'n', v, out),
+        Object::String(v, _) => bytes(b's', v, out),
+        Object::Array(items) => {
+            bytes(b'a', &(items.len() as u64).to_le_bytes(), out);
+            items.iter().for_each(|item| write_exact(item, out));
+        }
+        Object::Dictionary(dict) => write_exact_dict(dict, &[], out),
+        Object::Stream(stream) => {
+            write_exact_dict(&stream.dict, &[], out);
+            bytes(b'c', &stream.content, out);
+        }
+        Object::Reference((id, generation)) => {
+            out.push(b'R');
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&generation.to_le_bytes());
+        }
+    }
+}
+
+fn write_exact_dict(dict: &Dictionary, skip: &[&[u8]], out: &mut Vec<u8>) {
+    let mut entries: Vec<_> = dict.iter().filter(|(key, _)| !skip.contains(&key.as_slice())).collect();
+    entries.sort_by_key(|(key, _)| *key);
+    out.push(b'd');
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (key, value) in entries {
+        write_exact(&Object::Name(key.clone()), out);
+        write_exact(value, out);
+    }
+}
+
+fn exact_dict(dict: &Dictionary, skip: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_exact_dict(dict, skip, &mut out);
+    out
+}
+
 fn rewrite_refs(obj: &mut Object, remap: &HashMap<ObjectId, ObjectId>) {
     match obj {
         Object::Reference(id) => {
@@ -200,14 +281,14 @@ fn merge_objects(doc: &mut Document, remap: &HashMap<ObjectId, ObjectId>) {
 fn dedupe_bytes(doc: &mut Document) -> usize {
     let mut total = 0;
     for _ in 0..4 {
-        let mut first: HashMap<(String, &[u8]), ObjectId> = HashMap::new();
+        let mut first: HashMap<(Vec<u8>, &[u8]), ObjectId> = HashMap::new();
         let mut remap = HashMap::new();
         for (&id, obj) in &doc.objects {
             let Object::Stream(stream) = obj else { continue };
             if !is_image(doc, stream) {
                 continue;
             }
-            let key = (format!("{:?}", stream.dict), stream.content.as_slice());
+            let key = (exact_dict(&stream.dict, &[]), stream.content.as_slice());
             match first.get(&key) {
                 Some(&canonical) => {
                     remap.insert(id, canonical);
@@ -348,13 +429,100 @@ fn for_each_op(bytes: &[u8], mut on_op: impl FnMut(&[u8], &[f32], Option<&[u8]>)
     }
 }
 
-/// Largest on-page size, in inches (along image x, along image y), at which
-/// each image XObject is drawn.
-fn scan_content(doc: &Document, bytes: &[u8], resources: &[&Dictionary], base: Matrix, depth: u8, placed: &mut Placements) {
-    let mut stack = Vec::new();
-    let mut ctm = base;
-    for_each_op(bytes, |op, nums, last_name| {
-        match op {
+/// Limits shared by every thread of one placement scan.
+#[derive(Default)]
+struct ScanLimits {
+    scanned: AtomicU64,
+    live: AtomicU64,
+    /// `live` ran out at least once.
+    crowded: AtomicBool,
+}
+
+/// Decoded content, counted in `ScanLimits::live` while it exists.
+struct Content<'a> {
+    bytes: Vec<u8>,
+    held: u64,
+    limits: &'a ScanLimits,
+}
+
+impl Drop for Content<'_> {
+    fn drop(&mut self) {
+        self.limits.live.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
+fn too_complex(what: &str) -> Error {
+    Error::Pdf(format!("too complex: {what}"))
+}
+
+impl ScanLimits {
+    /// Count `bytes` as held, or fail. Never blocks: a thread already holds
+    /// the content of the enclosing page while it decodes a form.
+    fn hold(&self, bytes: u64) -> Result<Content<'_>, Error> {
+        if self.live.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_LIVE_CONTENT_BYTES {
+            self.live.fetch_sub(bytes, Ordering::Relaxed);
+            self.crowded.store(true, Ordering::Relaxed);
+            return Err(too_complex("content streams need too much memory"));
+        }
+        Ok(Content { bytes: Vec::new(), held: bytes, limits: self })
+    }
+
+    /// Run `decode(limit)` with memory accounted for: a small limit first,
+    /// which nearly every stream fits, then the full one.
+    fn decode(
+        &self,
+        encoded_len: usize,
+        decode: impl Fn(usize) -> lopdf::Result<Vec<u8>>,
+    ) -> Result<Content<'_>, Error> {
+        let usual = (encoded_len as u64 * 16).clamp(MIB, MAX_CONTENT_BYTES);
+        for limit in [usual, MAX_CONTENT_BYTES] {
+            let mut content = self.hold(limit)?;
+            match decode(limit as usize) {
+                Ok(bytes) => {
+                    let unused = limit.saturating_sub(bytes.len() as u64);
+                    content.held -= unused;
+                    self.live.fetch_sub(unused, Ordering::Relaxed);
+                    content.bytes = bytes;
+                    let charge = (content.bytes.len() as u64).max(MIN_SCAN_CHARGE);
+                    if self.scanned.fetch_add(charge, Ordering::Relaxed) + charge > MAX_SCANNED_BYTES {
+                        return Err(too_complex("too much page content"));
+                    }
+                    return Ok(content);
+                }
+                Err(lopdf::Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {}
+                // Unreadable content draws nothing here; it is written back as it was.
+                Err(_) => return Ok(content),
+            }
+        }
+        Err(too_complex("a content stream is too large"))
+    }
+}
+
+/// What the scan of one page (or of all pages, merged) found.
+#[derive(Default)]
+struct Scan {
+    /// Largest on-page size, in inches (along image x, along image y), at
+    /// which each image XObject is drawn.
+    placed: Placements,
+    /// Forms whose content was walked.
+    forms: HashSet<ObjectId>,
+}
+
+struct Scanner<'a> {
+    doc: &'a Document,
+    limits: &'a ScanLimits,
+    /// Forms being drawn right now, outermost first.
+    open: Vec<ObjectId>,
+    found: Scan,
+}
+
+impl Scanner<'_> {
+    fn content(&mut self, bytes: &[u8], resources: &[&Dictionary], base: Matrix) -> Result<(), Error> {
+        let mut stack = Vec::new();
+        let mut ctm = base;
+        let mut failed = None;
+        for_each_op(bytes, |op, nums, last_name| match op {
+            _ if failed.is_some() => {}
             b"q" => stack.push(ctm),
             b"Q" => ctm = stack.pop().unwrap_or(base),
             b"cm" if nums.len() >= 6 => {
@@ -362,65 +530,170 @@ fn scan_content(doc: &Document, bytes: &[u8], resources: &[&Dictionary], base: M
                 ctm = mul(&m, &ctm);
             }
             b"Do" => {
-                let Some(key) = last_name else { return };
-                let Some(id) = xobject_id(doc, resources, key) else { return };
-                let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { return };
-                match name(doc, &stream.dict, b"Subtype") {
-                    Some(b"Image") => {
-                        let w = ctm[0].hypot(ctm[1]) / 72.0;
-                        let h = ctm[2].hypot(ctm[3]) / 72.0;
-                        let entry = placed.entry(id).or_insert((0.0, 0.0));
-                        entry.0 = entry.0.max(w);
-                        entry.1 = entry.1.max(h);
-                    }
-                    Some(b"Form") if depth < MAX_FORM_DEPTH => {
-                        let form_matrix = stream
-                            .dict
-                            .get(b"Matrix")
-                            .ok()
-                            .and_then(|m| matrix_of(doc, m))
-                            .unwrap_or(IDENTITY);
-                        let own = stream.dict.get(b"Resources").ok().and_then(|r| deref(doc, r).as_dict().ok());
-                        let mut form_resources: Vec<&Dictionary> = own.into_iter().collect();
-                        form_resources.extend_from_slice(resources);
-                        let body = if stream.dict.has(b"Filter") {
-                            stream.decompressed_content().unwrap_or_default()
-                        } else {
-                            stream.content.clone()
-                        };
-                        scan_content(doc, &body, &form_resources, mul(&form_matrix, &ctm), depth + 1, placed);
-                    }
-                    _ => {}
+                if let Some(id) = last_name.and_then(|key| xobject_id(self.doc, resources, key)) {
+                    failed = self.draw(id, resources, &ctm).err();
                 }
             }
             _ => {}
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn draw(&mut self, id: ObjectId, resources: &[&Dictionary], ctm: &Matrix) -> Result<(), Error> {
+        let doc = self.doc;
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { return Ok(()) };
+        match name(doc, &stream.dict, b"Subtype") {
+            Some(b"Image") => {
+                let w = ctm[0].hypot(ctm[1]) / 72.0;
+                let h = ctm[2].hypot(ctm[3]) / 72.0;
+                grow(&mut self.found.placed, id, (w, h));
+            }
+            // A form may not draw itself, directly or through others.
+            Some(b"Form") if self.open.len() < MAX_FORM_DEPTH && !self.open.contains(&id) => {
+                let form_matrix =
+                    stream.dict.get(b"Matrix").ok().and_then(|m| matrix_of(doc, m)).unwrap_or(IDENTITY);
+                let own = stream.dict.get(b"Resources").ok().and_then(|r| deref(doc, r).as_dict().ok());
+                let mut form_resources: Vec<&Dictionary> = own.into_iter().collect();
+                form_resources.extend_from_slice(resources);
+                let body = self
+                    .limits
+                    .decode(stream.content.len(), |limit| stream.decompressed_content_with_limit(limit))?;
+                self.found.forms.insert(id);
+                self.open.push(id);
+                let result = self.content(&body.bytes, &form_resources, mul(&form_matrix, ctm));
+                self.open.pop();
+                result?;
+            }
+            _ => {}
         }
-    });
+        Ok(())
+    }
 }
 
-fn merge_placements(mut a: Placements, b: Placements) -> Placements {
-    for (id, (w, h)) in b {
-        let entry = a.entry(id).or_insert((0.0, 0.0));
-        entry.0 = entry.0.max(w);
-        entry.1 = entry.1.max(h);
-    }
+fn grow(placed: &mut Placements, id: ObjectId, (w, h): (f32, f32)) {
+    let entry = placed.entry(id).or_insert((0.0, 0.0));
+    entry.0 = entry.0.max(w);
+    entry.1 = entry.1.max(h);
+}
+
+fn merge_scans(mut a: Scan, b: Scan) -> Scan {
+    b.placed.into_iter().for_each(|(id, size)| grow(&mut a.placed, id, size));
+    a.forms.extend(b.forms);
     a
 }
 
-fn image_placements(doc: &Document) -> Placements {
-    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
-    pages
-        .par_iter()
-        .map(|&page_id| {
-            let mut placed = HashMap::new();
-            let bytes = doc.get_page_content(page_id);
-            let Ok((own, inherited)) = doc.get_page_resources(page_id) else { return placed };
-            let mut resources: Vec<&Dictionary> = own.into_iter().collect();
-            resources.extend(inherited.iter().filter_map(|id| doc.get_dictionary(*id).ok()));
-            scan_content(doc, &bytes, &resources, IDENTITY, 0, &mut placed);
-            placed
+/// `/UserUnit` of a page: how many 1/72 inch units one user space unit is.
+fn user_unit(doc: &Document, page_id: ObjectId) -> f32 {
+    doc.get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"UserUnit").ok())
+        .and_then(|unit| deref(doc, unit).as_float().ok())
+        .filter(|unit| unit.is_finite() && *unit > 0.0)
+        .unwrap_or(1.0)
+}
+
+fn scan_page(doc: &Document, page_id: ObjectId, limits: &ScanLimits) -> Result<Scan, Error> {
+    let Ok((own, inherited)) = doc.get_page_resources(page_id) else { return Ok(Scan::default()) };
+    let mut resources: Vec<&Dictionary> = own.into_iter().collect();
+    resources.extend(inherited.iter().filter_map(|id| doc.get_dictionary(*id).ok()));
+    let encoded_len = doc
+        .get_page_contents(page_id)
+        .iter()
+        .filter_map(|id| doc.get_object(*id).and_then(Object::as_stream).ok())
+        .map(|stream| stream.content.len())
+        .sum();
+    let body = limits.decode(encoded_len, |limit| doc.get_page_content_with_limit(page_id, limit))?;
+    let unit = user_unit(doc, page_id);
+    let mut scanner = Scanner { doc, limits, open: Vec::new(), found: Scan::default() };
+    scanner.content(&body.bytes, &resources, [unit, 0.0, 0.0, unit, 0.0, 0.0])?;
+    Ok(scanner.found)
+}
+
+/// Images that something the scan does not walk may draw: tiling patterns,
+/// annotation appearances, soft mask groups, Type 3 glyphs, very deep forms.
+/// Their real size is unknown, even if a page also draws them.
+fn images_drawn_elsewhere(doc: &Document, walked: &HashSet<ObjectId>) -> HashSet<ObjectId> {
+    let mut images = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<&Dictionary> = doc
+        .objects
+        .iter()
+        .filter_map(|(id, obj)| match obj {
+            Object::Stream(stream) if !walked.contains(id) => Some(&stream.dict),
+            Object::Dictionary(dict) if name(doc, dict, b"Subtype") == Some(b"Type3") => Some(dict),
+            _ => None,
         })
-        .reduce(HashMap::new, merge_placements)
+        .collect();
+    while let Some(dict) = pending.pop() {
+        let xobjects = dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|r| deref(doc, r).as_dict().ok())
+            .and_then(|r| r.get(b"XObject").ok())
+            .and_then(|x| deref(doc, x).as_dict().ok());
+        let Some(xobjects) = xobjects else { continue };
+        for id in xobjects.iter().filter_map(|(_, o)| o.as_reference().ok()) {
+            let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else { continue };
+            if is_image(doc, stream) {
+                images.insert(id);
+            } else if seen.insert(id) {
+                pending.push(&stream.dict);
+            }
+        }
+    }
+    images
+}
+
+fn scan_pages(doc: &Document, pages: &[ObjectId]) -> Result<Scan, Error> {
+    let limits = ScanLimits::default();
+    let scan = pages
+        .par_iter()
+        .map(|&page_id| scan_page(doc, page_id, &limits))
+        .try_reduce(Scan::default, |a, b| Ok(merge_scans(a, b)));
+    if scan.is_ok() || !limits.crowded.into_inner() {
+        return scan;
+    }
+    // Heavy pages did not fit in memory side by side. One at a time, the
+    // outcome depends only on the file, not on timing.
+    let limits = ScanLimits::default();
+    pages.iter().try_fold(Scan::default(), |found, &page_id| {
+        Ok(merge_scans(found, scan_page(doc, page_id, &limits)?))
+    })
+}
+
+/// Drawn size of every image for which it is fully known, and the soft masks.
+fn image_placements(doc: &Document) -> Result<(Placements, HashSet<ObjectId>), Error> {
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    let scan = scan_pages(doc, &pages)?;
+    let mut placed = scan.placed;
+    let mut unknown = images_drawn_elsewhere(doc, &scan.forms);
+
+    // A soft mask covers its image, so it is drawn at that image's size.
+    let mut soft_masks = HashSet::new();
+    let mut mask_sizes = Placements::new();
+    for (&id, obj) in &doc.objects {
+        let Object::Stream(stream) = obj else { continue };
+        let Some(mask_id) = stream.dict.get(b"SMask").ok().and_then(|o| o.as_reference().ok()) else { continue };
+        if !is_image(doc, stream) {
+            continue;
+        }
+        let Ok(mask) = doc.get_object(mask_id).and_then(Object::as_stream) else { continue };
+        soft_masks.insert(mask_id);
+        // /Matte needs the mask and its image to have the same pixel size.
+        if mask.dict.has(b"Matte") {
+            unknown.insert(id);
+            unknown.insert(mask_id);
+        }
+        match placed.get(&id) {
+            Some(&size) if !unknown.contains(&id) => grow(&mut mask_sizes, mask_id, size),
+            _ => {
+                unknown.insert(mask_id);
+            }
+        }
+    }
+    mask_sizes.into_iter().for_each(|(id, size)| grow(&mut placed, id, size));
+    placed.retain(|id, _| !unknown.contains(id));
+    Ok((placed, soft_masks))
 }
 
 // ---------------------------------------------------------------- candidates
@@ -460,15 +733,22 @@ fn filters(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
     }
 }
 
-fn semantics(dict: &Dictionary) -> String {
-    let mut d = dict.clone();
-    for key in [&b"Filter"[..], b"DecodeParms", b"Length", b"Width", b"Height"] {
-        d.remove(key);
-    }
-    format!("{d:?}")
+fn semantics(dict: &Dictionary) -> Vec<u8> {
+    exact_dict(dict, &[b"Filter", b"DecodeParms", b"Length", b"Width", b"Height"])
 }
 
-fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
+/// /ColorTransform 0 says a JPEG without an Adobe marker is stored as plain
+/// RGB. The decoder cannot be told that and would convert it from YCbCr.
+fn disables_color_transform(doc: &Document, dict: &Dictionary) -> bool {
+    let Ok(parms) = dict.get(b"DecodeParms").map(|o| deref(doc, o)) else { return false };
+    let parms = match parms {
+        Object::Array(items) => items.first().map(|o| deref(doc, o)),
+        other => Some(other),
+    };
+    parms.and_then(|o| o.as_dict().ok()).and_then(|d| int(doc, d, b"ColorTransform")) == Some(0)
+}
+
+fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &mut Stats) -> Vec<Job<'a>> {
     let mut jobs = Vec::new();
     for (&id, obj) in &doc.objects {
         let Object::Stream(stream) = obj else { continue };
@@ -487,6 +767,11 @@ fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
             skip("/Decode array");
             continue;
         }
+        // A color key compares exact sample values: any lossy change breaks it.
+        if matches!(dict.get(b"Mask").map(|o| deref(doc, o)), Ok(Object::Array(_))) {
+            skip("color key mask");
+            continue;
+        }
         if int(doc, dict, b"BitsPerComponent") != Some(8) {
             skip("not 8-bit");
             continue;
@@ -495,7 +780,12 @@ fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
             skip("no size");
             continue;
         };
-        if w <= 0 || h <= 0 || (w as u64) * (h as u64) < MIN_PIXELS {
+        let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
+            skip("no size");
+            continue;
+        };
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels < MIN_PIXELS {
             skip("tiny");
             continue;
         }
@@ -503,6 +793,10 @@ fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
             skip("color space (CMYK/Indexed/other)");
             continue;
         };
+        if pixels.saturating_mul(color.channels()) > MAX_IMAGE_BYTES {
+            skip("too large");
+            continue;
+        }
         let f = filters(doc, dict);
         let source = match f.iter().map(Vec::as_slice).collect::<Vec<_>>().as_slice() {
             [b"DCTDecode"] => Source::Jpeg,
@@ -512,14 +806,19 @@ fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
                 continue;
             }
         };
+        if matches!(source, Source::Jpeg) && disables_color_transform(doc, dict) {
+            skip("/ColorTransform 0");
+            continue;
+        }
         jobs.push(Job {
             id,
-            width: w as u32,
-            height: h as u32,
+            width,
+            height,
             color,
             source,
             stream,
             semantics: semantics(dict),
+            soft_mask: soft_masks.contains(&id),
         });
     }
     jobs
@@ -529,21 +828,27 @@ fn collect_jobs<'a>(doc: &'a Document, stats: &mut Stats) -> Vec<Job<'a>> {
 
 /// Decoded pixels, tightly packed in the job's color space.
 fn decode(job: &Job) -> Option<Vec<u8>> {
+    let expected = job.width as u64 * job.height as u64 * job.color.channels();
     let pixels = match job.source {
         Source::Jpeg => {
-            let img = image::load_from_memory_with_format(&job.stream.content, ImageFormat::Jpeg).ok()?;
-            if img.width() != job.width || img.height() != job.height {
+            let reader = || ImageReader::with_format(Cursor::new(&job.stream.content), ImageFormat::Jpeg);
+            // Check the real size before decoding: the dictionary may lie.
+            if reader().into_dimensions().ok()? != (job.width, job.height) {
                 return None;
             }
+            let img = reader().decode().ok()?;
             match job.color {
                 ColorSpace::Gray => img.into_luma8().into_raw(),
                 ColorSpace::Rgb => img.into_rgb8().into_raw(),
             }
         }
-        Source::Raw if job.stream.dict.has(b"Filter") => job.stream.decompressed_content().ok()?,
+        Source::Raw if job.stream.dict.has(b"Filter") => {
+            // PNG predictors add one byte per row before they are undone.
+            let limit = expected + u64::from(job.height);
+            job.stream.decompressed_content_with_limit(limit as usize).ok()?
+        }
         Source::Raw => job.stream.content.clone(),
     };
-    let expected = job.width as u64 * job.height as u64 * job.color.channels();
     (pixels.len() as u64 == expected).then_some(pixels)
 }
 
@@ -556,19 +861,32 @@ fn pixel_key(job: &Job, budget: &Budget) -> Option<u64> {
     Some(h.finish())
 }
 
-/// Scale factor (< 1) to bring the image down to `dpi` at its placed size,
-/// or `None` when it is not over-resolved enough to bother.
-fn downsample_scale(width: u32, height: u32, placed: Option<(f32, f32)>, dpi: f32, max_px: u32) -> Option<f32> {
-    match placed {
-        Some((w_in, h_in)) if w_in > 0.0 && h_in > 0.0 => {
-            let needed = (w_in * dpi / width as f32).max(h_in * dpi / height as f32);
-            (needed * DOWNSAMPLE_THRESHOLD < 1.0).then_some(needed)
-        }
-        _ => {
-            let long = width.max(height);
-            (long > max_px).then(|| max_px as f32 / long as f32)
+/// Scale factor (< 1) to bring the image down to `dpi` at its placed size, or
+/// `None` when that size is unknown or the image is not over-resolved enough.
+fn downsample_scale(width: u32, height: u32, placed: Option<(f32, f32)>, dpi: f32) -> Option<f32> {
+    let (w_in, h_in) = placed.filter(|(w, h)| *w > 0.0 && *h > 0.0)?;
+    let needed = (w_in * dpi / width as f32).max(h_in * dpi / height as f32);
+    (needed * DOWNSAMPLE_THRESHOLD < 1.0).then_some(needed)
+}
+
+/// Screenshots, diagrams, logos: mostly runs of one exact color, with hard
+/// edges between them. JPEG smears those edges, so such images stay lossless.
+/// A photo on a plain background has runs too, but its other steps are small.
+fn is_flat_art(pixels: &[u8], width: u32, color: ColorSpace) -> bool {
+    const HARD_STEP: u8 = 24;
+    let channels = color.channels() as usize;
+    let (mut same, mut soft, mut hard) = (0u64, 0u64, 0u64);
+    for row in pixels.chunks_exact(width as usize * channels) {
+        for (left, right) in row.chunks_exact(channels).zip(row.chunks_exact(channels).skip(1)) {
+            let step = left.iter().zip(right).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            match step {
+                0 => same += 1,
+                1..HARD_STEP => soft += 1,
+                _ => hard += 1,
+            }
         }
     }
+    same >= soft + hard && hard * 2 >= soft
 }
 
 fn resize(pixels: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, color: ColorSpace) -> Option<Vec<u8>> {
@@ -583,78 +901,71 @@ fn resize(pixels: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, color: ColorSpace) 
     Some(dst.into_vec())
 }
 
-/// Downsample (if over-resolved for its placement) and JPEG-encode pixels.
-/// Returns (jpeg bytes, width, height).
-#[allow(clippy::too_many_arguments)]
-fn to_jpeg(
-    mut pixels: Vec<u8>,
-    mut w: u32,
-    mut h: u32,
-    color: ColorSpace,
-    placed: Option<(f32, f32)>,
-    dpi: f32,
-    max_px: u32,
-    quality: u8,
-    progressive: bool,
-) -> Option<(Vec<u8>, u32, u32)> {
-    if let Some(scale) = downsample_scale(w, h, placed, dpi, max_px) {
-        let nw = ((w as f32 * scale).round() as u32).max(1);
-        let nh = ((h as f32 * scale).round() as u32).max(1);
-        pixels = resize(pixels, w, h, nw, nh, color)?;
-        (w, h) = (nw, nh);
-    }
+fn to_jpeg(pixels: &[u8], w: u32, h: u32, color: ColorSpace, quality: u8) -> Option<Vec<u8>> {
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
     let mut bytes = Vec::new();
     let mut encoder = Encoder::new(&mut bytes, quality);
     encoder.set_optimized_huffman_tables(true);
-    encoder.set_progressive(progressive);
     let color_type = match color {
         ColorSpace::Gray => ColorType::Luma,
         ColorSpace::Rgb => {
-            encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
+            encoder.set_sampling_factor(if quality >= FULL_CHROMA_QUALITY {
+                SamplingFactor::R_4_4_4
+            } else {
+                SamplingFactor::R_4_2_0
+            });
             ColorType::Rgb
         }
     };
-    encoder.encode(&pixels, w16, h16, color_type).ok()?;
-    Some((bytes, w, h))
+    encoder.encode(pixels, w16, h16, color_type).ok()?;
+    Some(bytes)
 }
 
+fn to_flate(pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(pixels).ok()?;
+    encoder.finish().ok()
+}
+
+/// Downsample (if over-resolved for its placement) and encode. `None` when
+/// the result is not smaller than the original.
 fn encode(job: &Job, placed: Option<(f32, f32)>, opts: &Options, budget: &Budget) -> Option<Encoded> {
     let _lease = budget.lease(job.cost());
-    let pixels = decode(job)?;
-    let (bytes, width, height) = to_jpeg(
-        pixels,
-        job.width,
-        job.height,
-        job.color,
-        placed,
-        opts.dpi,
-        opts.max_px(),
-        opts.quality,
-        false,
-    )?;
-    (bytes.len() < job.stream.content.len()).then_some(Encoded { id: job.id, width, height, bytes })
-}
-
-fn set_jpeg(stream: &mut Stream, bytes: Vec<u8>, width: u32, height: u32) {
-    stream.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
-    stream.dict.remove(b"DecodeParms");
-    stream.dict.set("Width", Object::Integer(width.into()));
-    stream.dict.set("Height", Object::Integer(height.into()));
-    stream.set_content(bytes);
+    let mut pixels = decode(job)?;
+    let (mut width, mut height) = (job.width, job.height);
+    let lossless =
+        job.soft_mask || (matches!(job.source, Source::Raw) && is_flat_art(&pixels, job.width, job.color));
+    if let Some(scale) = downsample_scale(width, height, placed, opts.dpi) {
+        let nw = ((width as f32 * scale).round() as u32).max(1);
+        let nh = ((height as f32 * scale).round() as u32).max(1);
+        pixels = resize(pixels, width, height, nw, nh, job.color)?;
+        (width, height) = (nw, nh);
+    }
+    let (filter, bytes): (&'static [u8], _) = if lossless {
+        (b"FlateDecode", to_flate(&pixels)?)
+    } else {
+        (b"DCTDecode", to_jpeg(&pixels, width, height, job.color, opts.quality)?)
+    };
+    (bytes.len() < job.stream.content.len()).then_some(Encoded { id: job.id, width, height, bytes, filter })
 }
 
 fn apply(doc: &mut Document, enc: Encoded) {
     let Ok(Object::Stream(stream)) = doc.get_object_mut(enc.id) else { return };
-    set_jpeg(stream, enc.bytes, enc.width, enc.height);
+    stream.dict.set("Filter", Object::Name(enc.filter.to_vec()));
+    stream.dict.remove(b"DecodeParms");
+    stream.dict.set("Width", Object::Integer(enc.width.into()));
+    stream.dict.set("Height", Object::Integer(enc.height.into()));
+    stream.set_content(enc.bytes);
 }
 
 // ---------------------------------------------------------------- 3-5. images
 
-fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) {
+type Group = (usize, Vec<usize>, Option<(f32, f32)>);
+
+fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) -> Result<(), Error> {
     let budget = Budget::new(opts.mem_budget);
-    let placements = image_placements(doc);
-    let jobs = collect_jobs(doc, stats);
+    let (placements, soft_masks) = image_placements(doc)?;
+    let jobs = collect_jobs(doc, &soft_masks, stats);
 
     let keys: Vec<Option<u64>> = jobs.par_iter().map(|job| pixel_key(job, &budget)).collect();
     let mut groups: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -666,15 +977,15 @@ fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) {
     }
 
     // Each group: (representative job index, members, largest placement).
-    let groups: Vec<(usize, Vec<usize>, Option<(f32, f32)>)> = groups
+    let groups: Vec<Group> = groups
         .into_values()
         .map(|members| {
+            // One member of unknown size makes the size of the group unknown.
             let placed = members
                 .iter()
-                .filter_map(|&i| placements.get(&jobs[i].id))
-                .fold(None, |acc: Option<(f32, f32)>, &(w, h)| {
-                    Some(acc.map_or((w, h), |(a, b)| (a.max(w), b.max(h))))
-                });
+                .map(|&i| placements.get(&jobs[i].id).copied())
+                .reduce(|a, b| a.zip(b).map(|((w, h), (w2, h2))| (w.max(w2), h.max(h2))))
+                .flatten();
             (members[0], members, placed)
         })
         .collect();
@@ -700,51 +1011,70 @@ fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) {
         apply(doc, enc);
     }
     merge_objects(doc, &remap);
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 6. streams
 
+/// Deflate `raw` at level 9 without ever holding its decoded bytes. `None`
+/// when it cannot be read, passes a limit, or does not end up under `max_len`.
+pub(crate) fn deflate_smaller(mut raw: impl Read, max_len: usize, total: &AtomicU64) -> Option<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut stream_total = 0u64;
+    loop {
+        let n = raw.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        stream_total += n as u64;
+        if stream_total > MAX_DEFLATE_STREAM_BYTES
+            || total.fetch_add(n as u64, Ordering::Relaxed) > MAX_DEFLATE_TOTAL_BYTES
+        {
+            return None;
+        }
+        encoder.write_all(&chunk[..n]).ok()?;
+        if encoder.get_ref().len() >= max_len {
+            return None;
+        }
+    }
+    encoder.finish().ok().filter(|out| out.len() < max_len)
+}
+
 /// Re-deflate a non-image stream at level 9 (or deflate it if raw).
 /// Returns bytes saved.
-fn deflate_best(stream: &mut Stream) -> i64 {
+fn deflate_best(stream: &mut Stream, total: &AtomicU64) -> i64 {
     let dict = &stream.dict;
     if matches!(dict.get(b"Subtype").and_then(Object::as_name), Ok(b"Image"))
         || matches!(dict.get(b"Type").and_then(Object::as_name), Ok(b"XRef" | b"ObjStm"))
     {
         return 0;
     }
-    let raw = match dict.get(b"Filter") {
-        Err(_) if stream.allows_compression => stream.content.clone(),
-        Ok(Object::Name(n)) if n == b"FlateDecode" && !dict.has(b"DecodeParms") => match stream.decompressed_content() {
-            Ok(raw) => raw,
-            Err(_) => return 0,
-        },
-        _ => return 0,
+    let old_len = stream.content.len();
+    let out = match dict.get(b"Filter") {
+        Err(_) if stream.allows_compression => deflate_smaller(stream.content.as_slice(), old_len, total),
+        Ok(Object::Name(n)) if n == b"FlateDecode" && !dict.has(b"DecodeParms") => {
+            deflate_smaller(ZlibDecoder::new(stream.content.as_slice()), old_len, total)
+        }
+        _ => None,
     };
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-    if encoder.write_all(&raw).is_err() {
-        return 0;
-    }
-    let Ok(out) = encoder.finish() else { return 0 };
-    let saved = stream.content.len() as i64 - out.len() as i64;
-    if saved <= 0 {
-        return 0;
-    }
+    let Some(out) = out else { return 0 };
+    let saved = old_len as i64 - out.len() as i64;
     stream.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
     stream.set_content(out);
     saved
 }
 
 fn recompress_streams(doc: &mut Document) -> i64 {
+    let total = AtomicU64::new(0);
     doc.objects
         .par_iter_mut()
         .map(|(_, obj)| match obj {
-            Object::Stream(stream) => deflate_best(stream),
+            Object::Stream(stream) => deflate_best(stream, &total),
             _ => 0,
         })
         .sum()
 }
-
 
 // ---------------------------------------------------------------- entry point
 
@@ -752,7 +1082,8 @@ fn recompress_streams(doc: &mut Document) -> i64 {
 pub enum Error {
     /// Encrypted input: not supported natively.
     Encrypted,
-    /// lopdf could not read or write the document.
+    /// lopdf could not read or write the document, or it is damaged or too
+    /// complex to process safely.
     Pdf(String),
 }
 
@@ -765,15 +1096,53 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// Refuse a file that lopdf could only read in part. Loading skips objects it
+/// cannot parse, and writing the rest would silently lose content.
+fn check_complete(doc: &Document) -> Result<(), Error> {
+    fn missing(doc: &Document, obj: &Object) -> Option<ObjectId> {
+        match obj {
+            Object::Reference(id) => {
+                // A reference to an object the file never had is a legal null.
+                let listed = match doc.reference_table.get(id.0) {
+                    Some(XrefEntry::Normal { generation, .. }) => *generation == id.1,
+                    Some(XrefEntry::Compressed { .. }) => id.1 == 0,
+                    _ => false,
+                };
+                (listed && !doc.objects.contains_key(id)).then_some(*id)
+            }
+            Object::Array(items) => items.iter().find_map(|o| missing(doc, o)),
+            Object::Dictionary(dict) => dict.iter().find_map(|(_, o)| missing(doc, o)),
+            Object::Stream(stream) => stream.dict.iter().find_map(|(_, o)| missing(doc, o)),
+            _ => None,
+        }
+    }
+    if doc.xref_recovery == Some(XrefRecovery::Reconstructed) {
+        return Err(Error::Pdf("damaged: the cross-reference table is unreadable".into()));
+    }
+    let lost = doc
+        .objects
+        .values()
+        .chain(doc.trailer.iter().map(|(_, o)| o))
+        .find_map(|o| missing(doc, o));
+    match lost {
+        Some((id, generation)) => Err(Error::Pdf(format!("damaged: object {id} {generation} is unreadable"))),
+        None => Ok(()),
+    }
+}
+
 /// Compress a whole PDF held in memory. Returns the new file and stats.
 pub fn compress(input: &[u8], opts: &Options) -> Result<(Vec<u8>, Stats), Error> {
-    let mut doc = Document::load_mem(input).map_err(|e| Error::Pdf(format!("load: {e}")))?;
+    let load_options = LoadOptions { max_decompressed_size: Some(MAX_OBJECT_STREAM_BYTES), ..LoadOptions::default() };
+    let mut doc = Document::load_mem_with_options(input, load_options).map_err(|e| Error::Pdf(format!("load: {e}")))?;
     if doc.trailer.has(b"Encrypt") {
         return Err(Error::Encrypted);
     }
+    // Unused objects first: damage in them does not matter.
+    doc.prune_objects();
+    check_complete(&doc)?;
     let mut stats = Stats { byte_deduped: dedupe_bytes(&mut doc), ..Stats::default() };
     if opts.images {
-        process_images(&mut doc, opts, &mut stats);
+        process_images(&mut doc, opts, &mut stats)?;
     }
     doc.delete_zero_length_streams();
     doc.prune_objects();

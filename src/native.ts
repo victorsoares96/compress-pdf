@@ -24,8 +24,7 @@ export type NativeBinding = {
       quality?: number;
       memoryBudgetMb?: number;
       lossless?: boolean;
-    },
-    signal?: AbortSignal
+    }
   ): Promise<{
     data: Buffer;
     stats: {
@@ -59,12 +58,18 @@ const MEMORY_PER_INPUT_BYTE = 3;
 
 const DEFAULT_NATIVE_MEMORY_MB = 1024;
 
+let cachedLibcSuffix: string | undefined;
+
+/** Cached: a diagnostic report is slow and blocks the event loop. */
 function libcSuffix(): string {
   if (os.platform() !== 'linux') return '';
-  const report = process.report?.getReport() as
-    | { header?: { glibcVersionRuntime?: string } }
-    | undefined;
-  return report?.header?.glibcVersionRuntime ? '-gnu' : '-musl';
+  if (cachedLibcSuffix === undefined) {
+    const report = process.report?.getReport() as {
+      header?: { glibcVersionRuntime?: string };
+    };
+    cachedLibcSuffix = report?.header?.glibcVersionRuntime ? '-gnu' : '-musl';
+  }
+  return cachedLibcSuffix;
 }
 
 /** File name of the addon for this platform, as `native:build` writes it. */
@@ -154,6 +159,8 @@ type NativeRun = {
   engine: Exclude<Engine, 'ghostscript'>;
   resolution: ResolutionSetting;
   imageQuality: number;
+  /** Milliseconds for reading, waiting and compressing. 0 means no limit. */
+  timeout: number;
   startTime: number;
 };
 
@@ -173,87 +180,146 @@ function fail(engine: NativeRun['engine'], reason: string): NativeOutcome {
   return { kind: 'fallback', reason };
 }
 
-async function readInput(
-  source: PdfSource,
-  maxBytes: number
-): Promise<{ bytes?: Buffer; size: number }> {
+type NativeInput = {
+  size: number;
+  /** Load the bytes. A path is read only here, after memory is reserved. */
+  read(): Promise<Buffer>;
+  /** Bytes already in memory, for the Ghostscript fallback. */
+  bytes?: Buffer;
+};
+
+async function openInput(source: PdfSource): Promise<NativeInput> {
   if (typeof source === 'string') {
     if (!fs.existsSync(source)) {
       throw new CompressPdfError(`File not found: ${source}`);
     }
     const { size } = await fs.promises.stat(source);
-    if (size > maxBytes) return { size };
-    return { bytes: await fs.promises.readFile(source), size };
+    return { size, read: () => fs.promises.readFile(source) };
   }
-  if (Buffer.isBuffer(source)) return { bytes: source, size: source.length };
-  if (source instanceof Uint8Array) {
-    const bytes = Buffer.from(
-      source.buffer,
-      source.byteOffset,
-      source.byteLength
-    );
-    return { bytes, size: bytes.length };
+
+  let bytes: Buffer;
+  if (Buffer.isBuffer(source)) {
+    bytes = source;
+  } else if (source instanceof Uint8Array) {
+    bytes = Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+  } else if (source instanceof ArrayBuffer) {
+    bytes = Buffer.from(source);
+  } else {
+    // Streams can be read once: read them here and hand the bytes to
+    // Ghostscript if the native engine says no.
+    const held = await holdPdf(source);
+    try {
+      bytes = held.bytes ?? (await fs.promises.readFile(held.filePath));
+    } finally {
+      if (held.temp) {
+        await fs.promises.unlink(held.filePath).catch(() => undefined);
+      }
+    }
   }
-  if (source instanceof ArrayBuffer) {
-    const bytes = Buffer.from(source);
-    return { bytes, size: bytes.length };
-  }
-  // Streams can be read once: read them here and hand the bytes to
-  // Ghostscript if the native engine says no.
-  const held = await holdPdf(source);
-  try {
-    const bytes = await fs.promises.readFile(held.filePath);
-    return { bytes, size: bytes.length };
-  } finally {
-    if (held.temp) await fs.promises.unlink(held.filePath).catch(() => {});
-  }
+  return { size: bytes.length, bytes, read: async () => bytes };
 }
 
-function withTimeout<T>(
-  task: Promise<T>,
-  timeout: number | undefined,
-  signal: AbortSignal | undefined
-): Promise<T> {
-  if (!timeout && !signal) return task;
-  return new Promise<T>((resolve, reject) => {
-    let timer: NodeJS.Timeout | undefined;
-    let onAbort = (): void => {};
-    const cleanup = (): void => {
+type Deadline = {
+  /** Aborts on the caller's signal or on the timeout. */
+  signal: AbortSignal;
+  /** Settle like `task`, or reject as soon as the deadline aborts. */
+  race<T>(task: Promise<T>): Promise<T>;
+  close(): void;
+};
+
+/**
+ * One time limit and one abort signal for the whole native run. The signal's
+ * reason is always a CompressPdfError.
+ */
+function openDeadline(timeout: number, user?: AbortSignal): Deadline {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const onUserAbort = (): void => {
+    controller.abort(new CompressPdfError('Native compression was aborted.'));
+  };
+  if (user?.aborted) onUserAbort();
+  else user?.addEventListener('abort', onUserAbort, { once: true });
+  const timer =
+    timeout > 0
+      ? setTimeout(() => {
+          controller.abort(
+            new CompressPdfError(
+              `Native compression timed out after ${timeout} ms.`
+            )
+          );
+        }, timeout)
+      : undefined;
+
+  return {
+    signal,
+    race<T>(task: Promise<T>): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        // Always attached, so a late failure is never an unhandled rejection.
+        task.then(resolve, reject).finally(() => {
+          signal.removeEventListener('abort', onAbort);
+        });
+      });
+    },
+    close(): void {
       if (timer) clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    // The native task keeps running in the background: it cannot be
-    // interrupted. Its memory reservation is released when it really ends.
-    onAbort = (): void => {
-      cleanup();
-      reject(new CompressPdfError('Native compression was aborted.'));
-    };
-    if (timeout) {
-      timer = setTimeout(() => {
-        cleanup();
-        reject(
-          new CompressPdfError(
-            `Native compression timed out after ${timeout} ms.`
-          )
-        );
-      }, timeout);
+      user?.removeEventListener('abort', onUserAbort);
+    },
+  };
+}
+
+/**
+ * Memory to reserve for an input. The floor keeps many tiny files from
+ * running more native jobs at once than the machine has cores.
+ */
+function reservation(size: number, capacity: number): number {
+  return Math.max(
+    size * MEMORY_PER_INPUT_BYTE,
+    capacity / os.availableParallelism()
+  );
+}
+
+/**
+ * Reserve memory, load the input and compress it. The reservation is held
+ * until the work really ends: a running native job cannot be interrupted.
+ */
+async function runReserved(
+  binding: NativeBinding,
+  input: NativeInput,
+  settings: { dpi: number; quality?: number },
+  signal: AbortSignal
+): Promise<{ bytes: Buffer; data?: Buffer; refused?: string }> {
+  const pool = nativeSemaphore();
+  const release = await pool.acquire(
+    reservation(input.size, pool.capacity),
+    signal
+  );
+  try {
+    const bytes = await input.read();
+    signal.throwIfAborted();
+    if (bytes.length === 0) {
+      throw new CompressPdfError('the PDF is empty');
     }
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-    task.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
+    try {
+      const { data } = await binding.compress(bytes, settings);
+      return { bytes, data };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        message.startsWith('COMPRESS_PDF_ENCRYPTED') ||
+        message.startsWith('COMPRESS_PDF_NATIVE')
+      ) {
+        return { bytes, refused: message };
       }
-    );
-  });
+      throw error;
+    }
+  } finally {
+    release();
+  }
 }
 
 function finishResult(
@@ -320,50 +386,46 @@ export async function compressNative(run: NativeRun): Promise<NativeOutcome> {
     engine === 'auto'
       ? (options.nativeMaxBytes ?? DEFAULT_NATIVE_MAX_BYTES)
       : Infinity;
-  const { bytes, size } = await readInput(run.inputs[0], maxBytes);
-  if (!bytes || size > maxBytes) {
-    return {
-      kind: 'fallback',
-      reason: `input of ${size} bytes over nativeMaxBytes ${maxBytes}`,
-      source: bytes,
-    };
-  }
-  if (bytes.length === 0) {
-    throw new CompressPdfError('the PDF is empty');
-  }
-
-  const release = await nativeSemaphore().acquire(
-    bytes.length * MEMORY_PER_INPUT_BYTE,
-    options.signal
-  );
-  const task = binding
-    .compress(
-      bytes,
-      {
-        dpi: run.imageQuality,
-        quality: PRESET_QUALITY[run.resolution as Resolution],
-      },
-      options.signal
-    )
-    .finally(release);
-
-  let data: Buffer;
+  const deadline = openDeadline(run.timeout, options.signal);
   try {
-    ({ data } = await withTimeout(task, options.timeout, options.signal));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const engineRefused =
-      message.startsWith('COMPRESS_PDF_ENCRYPTED') ||
-      message.startsWith('COMPRESS_PDF_NATIVE');
-    if (engineRefused && engine === 'auto') {
-      return { kind: 'fallback', reason: message, source: bytes };
+    deadline.signal.throwIfAborted();
+    const input = await deadline.race(openInput(run.inputs[0]));
+    if (input.size > maxBytes) {
+      return {
+        kind: 'fallback',
+        reason: `input of ${input.size} bytes over nativeMaxBytes ${maxBytes}`,
+        source: input.bytes,
+      };
     }
-    if (error instanceof CompressPdfError) throw error;
-    throw new CompressPdfError(`Native compression failed: ${message}`, error);
-  }
 
-  return {
-    kind: 'done',
-    result: await finishResult(bytes, data, options, run.startTime),
-  };
+    const { bytes, data, refused } = await deadline.race(
+      runReserved(
+        binding,
+        input,
+        {
+          dpi: run.imageQuality,
+          quality: PRESET_QUALITY[run.resolution as Resolution],
+        },
+        deadline.signal
+      )
+    );
+    if (!data) {
+      const reason = refused ?? 'no output';
+      if (engine === 'auto') {
+        return { kind: 'fallback', reason, source: bytes };
+      }
+      throw new CompressPdfError(`Native compression failed: ${reason}`);
+    }
+
+    return {
+      kind: 'done',
+      result: await finishResult(bytes, data, options, run.startTime),
+    };
+  } catch (error) {
+    if (error instanceof CompressPdfError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CompressPdfError(`Native compression failed: ${message}`, error);
+  } finally {
+    deadline.close();
+  }
 }
