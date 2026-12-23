@@ -33,7 +33,7 @@ use fast_image_resize as fr;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::{ImageFormat, ImageReader};
 use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use jpeg_encoder::{ColorType, SamplingFactor};
 use lopdf::{
     xref::{XrefEntry, XrefRecovery},
     DecompressError, Dictionary, Document, Object, ObjectId, SaveOptions, Stream,
@@ -43,6 +43,7 @@ use rayon::prelude::*;
 use crate::{
     bilevel,
     document::{self, Metadata},
+    jpeg,
 };
 
 pub(crate) const MIN_PIXELS: u64 = 64 * 64;
@@ -1037,24 +1038,20 @@ fn resize(pixels: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, color: ColorSpace) 
 
 fn to_jpeg(pixels: &[u8], w: u32, h: u32, color: ColorSpace, quality: u8) -> Option<Vec<u8>> {
     let (w16, h16) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes, quality);
-    encoder.set_optimized_huffman_tables(true);
-    encoder.set_sampling_factor(if quality >= FULL_CHROMA_QUALITY {
+    let sampling = if quality >= FULL_CHROMA_QUALITY {
         SamplingFactor::R_4_4_4
     } else {
         SamplingFactor::R_4_2_0
-    });
+    };
     match color {
-        ColorSpace::Gray => encoder.encode(pixels, w16, h16, ColorType::Luma).ok()?,
-        ColorSpace::Rgb => encoder.encode(pixels, w16, h16, ColorType::Rgb).ok()?,
+        ColorSpace::Gray => jpeg::encode(pixels, w16, h16, ColorType::Luma, quality, sampling),
+        ColorSpace::Rgb => jpeg::encode(pixels, w16, h16, ColorType::Rgb, quality, sampling),
         ColorSpace::Cmyk => {
             // The encoder follows Photoshop and stores ink inverted.
             let light: Vec<u8> = pixels.iter().map(|ink| 255 - ink).collect();
-            encoder.encode(&light, w16, h16, ColorType::CmykAsYcck).ok()?;
+            jpeg::encode(&light, w16, h16, ColorType::CmykAsYcck, quality, sampling)
         }
     }
-    Some(bytes)
 }
 
 fn to_flate(pixels: &[u8]) -> Option<Vec<u8>> {

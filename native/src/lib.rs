@@ -12,6 +12,7 @@ pub mod bilevel;
 pub mod document;
 pub mod engine;
 pub mod jbig2;
+mod jpeg;
 #[cfg(test)]
 mod tests;
 
