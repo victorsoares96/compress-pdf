@@ -417,14 +417,14 @@ describe.skipIf(!fs.existsSync(realBinary))('real native binary', () => {
       'examples',
       'A17_FlightPlan.pdf'
     );
-    const original = await parsePDF(fs.readFileSync(example));
+    const original = await parsePDF({ data: fs.readFileSync(example) });
 
     const result = await compress(example, { engine: 'native' });
 
     expect(result.engine).toBe('native');
     expect(result.subarray(0, 5).toString()).toBe('%PDF-');
     expect(result.compressedSize).toBeLessThanOrEqual(result.originalSize);
-    const parsed = await parsePDF(result);
+    const parsed = await parsePDF({ data: result });
     expect(parsed.numpages).toBe(original.numpages);
   });
 
