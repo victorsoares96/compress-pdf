@@ -4,6 +4,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   # Fail in seconds, not after building for every platform.
   check:
@@ -17,45 +20,33 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: test "$TAG" = "v$(node -p 'require("./package.json").version')"
 
-      - name: Check the npm token
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
-          npm whoami
-
   native:
     name: Native
     needs: check
     uses: ./.github/workflows/native.yml
 
+  # Needs no token: npm trusts this file. That is set in the package settings
+  # on npmjs.com, under Trusted Publisher, by the name `publish.yml`.
   publish:
     name: Publish
     needs: native
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - uses: actions/setup-node@v7
         with:
           node-version: '26.x'
+          registry-url: 'https://registry.npmjs.org'
 
       - uses: actions/download-artifact@v8
         with:
           name: npm-package
 
       # The same file that was installed and tested on every system.
-      - id: publish
-        uses: JS-DevTools/npm-publish@v4
-        with:
-          token: ${{ secrets.NPM_TOKEN }}
-          package: compress-pdf.tgz
-          tag: ${{ github.event.release.prerelease && 'beta' || 'latest' }}
-
-      # Nothing is published when the version is already on npm.
-      - name: Check that it was published
+      - name: Publish
         env:
-          TYPE: ${{ steps.publish.outputs.type }}
-          VERSION: ${{ steps.publish.outputs.version }}
-        run: |
-          echo "compress-pdf@$VERSION ($TYPE)"
-          test -n "$TYPE"
+          TAG: ${{ github.event.release.prerelease && 'beta' || 'latest' }}
+        run: npm publish ./compress-pdf.tgz --ignore-scripts --tag "$TAG"

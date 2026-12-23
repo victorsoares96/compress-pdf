@@ -17,6 +17,11 @@ on:
 permissions:
   contents: read
 
+# A new push replaces the build of the one before.
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Test
