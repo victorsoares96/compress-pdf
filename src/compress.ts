@@ -6,7 +6,7 @@ import childProcess from 'child_process';
 import { randomUUID } from 'crypto';
 import type { Readable } from 'node:stream';
 import getBinPath from './get-bin-path';
-import analyze, { pdfPageCount, presetForKind } from './analyze';
+import analyze, { classifyPdf, pdfPageCount, presetForKind } from './analyze';
 import { assertPagesWithin, expandPages, parsePages } from './pages';
 import { assertMetadata, buildDocinfoProgram } from './metadata';
 import {
@@ -429,7 +429,6 @@ async function compress(
   }
   const { resolution: requestedResolution, ...optionsWithoutResolution } =
     userOptions;
-  const resolvedGsModule = userOptions.gsModule ?? getBinPath(os.platform());
   let resolvedResolution: Resolution = defaultOptions.resolution;
   if (requestedResolution && requestedResolution !== 'auto') {
     resolvedResolution = requestedResolution;
@@ -454,7 +453,7 @@ async function compress(
   const mergedOptions: ResolvedOptions = {
     ...defaultOptions,
     ...optionsWithoutResolution,
-    gsModule: resolvedGsModule,
+    gsModule: userOptions.gsModule ?? '',
     resolution: resolvedResolution,
   };
 
@@ -469,25 +468,28 @@ async function compress(
   if (engine !== 'ghostscript') {
     const outcome = await compressNative({
       inputs,
-      options: userOptions,
+      // The canonical page list, as Ghostscript gets it.
+      options: { ...userOptions, pages: pageList },
       engine,
       resolution: requestedResolution ?? defaultOptions.resolution,
       imageQuality: mergedOptions.imageQuality,
       timeout: mergedOptions.timeout,
       startTime,
+      presetFor: ({ images, fonts }) =>
+        presetForKind(classifyPdf(images, fonts)),
     });
     if (outcome.kind === 'done') return outcome.result;
     // A stream already read by the native path comes back as bytes.
-    return compress(outcome.source ?? file, {
+    return compress(outcome.sources ?? file, {
       ...options,
       engine: 'ghostscript',
     });
   }
 
+  const gsModule = userOptions.gsModule ?? getBinPath(os.platform());
   const {
     imageQuality,
     compatibilityLevel,
-    gsModule,
     pdfPassword,
     removePasswordAfterCompression,
     timeout,

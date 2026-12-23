@@ -5,8 +5,13 @@ on:
     types: [published]
 
 jobs:
+  native:
+    name: Native
+    uses: ./.github/workflows/native.yml
+
   publish:
     name: Publish
+    needs: native
     runs-on: ubuntu-latest
 
     steps:
@@ -22,6 +27,18 @@ jobs:
 
       - name: Build
         run: yarn build
+
+      - name: Collect the native engine of every platform
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: native
+          merge-multiple: true
+
+      - name: Check that no platform is missing
+        run: |
+          ls -l native/*.node
+          test "$(ls native/*.node | wc -l)" -eq 7
 
       - name: Post Build
         run : yarn ci-postbuild

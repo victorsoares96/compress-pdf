@@ -1,0 +1,98 @@
+name: Native Engine
+
+# Builds the Rust addon for every platform the package ships. Runs on pull
+# requests that touch it, and as the first step of a release.
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'scripts/smoke-native.js'
+      - '.github/workflows/native.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust tests
+        working-directory: native
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds run in the oldest image that is still maintained, so
+          # the addon also loads on distributions with an older libc.
+          - {
+              name: linux-x64-gnu,
+              runner: ubuntu-latest,
+              rust: 'rust:1-bullseye',
+              node: 'node:20-bullseye-slim',
+            }
+          - {
+              name: linux-arm64-gnu,
+              runner: ubuntu-24.04-arm,
+              rust: 'rust:1-bullseye',
+              node: 'node:20-bullseye-slim',
+            }
+          - {
+              name: linux-x64-musl,
+              runner: ubuntu-latest,
+              rust: 'rust:1-alpine',
+              node: 'node:20-alpine',
+            }
+          - {
+              name: linux-arm64-musl,
+              runner: ubuntu-24.04-arm,
+              rust: 'rust:1-alpine',
+              node: 'node:20-alpine',
+            }
+          - { name: darwin-arm64, runner: macos-15 }
+          - { name: darwin-x64, runner: macos-15-intel }
+          - { name: win32-x64, runner: windows-latest }
+    env:
+      ADDON: compress-pdf-native.${{ matrix.name }}.node
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.rust }}
+        with:
+          node-version: '20.x'
+
+      - name: Build
+        if: ${{ !matrix.rust }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          node scripts/build-native.js
+          node scripts/smoke-native.js
+
+      # -crt-static: a musl addon has to use the libc of the Node process.
+      - name: Build in a container
+        if: ${{ matrix.rust }}
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work/native -e RUSTFLAGS="${{ endsWith(matrix.name, 'musl') && '-C target-feature=-crt-static' || '' }}" \
+            ${{ matrix.rust }} sh -c 'if command -v apk; then apk add --no-cache musl-dev; fi; cargo build --release --locked'
+          cp native/target/release/libcompress_pdf_native.so "native/$ADDON"
+          docker run --rm -v "$PWD:/work" -w /work ${{ matrix.node }} node scripts/smoke-native.js
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.name }}
+          path: native/${{ env.ADDON }}
+          if-no-files-found: error

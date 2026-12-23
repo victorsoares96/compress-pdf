@@ -61,7 +61,8 @@
     "dist",
     "scripts",
     "bin/compress-pdf",
-    "bin/gs/.gitkeep"
+    "bin/gs/.gitkeep",
+    "native/*.node"
   ],
   "keywords": [
     "library",

@@ -3,8 +3,10 @@ import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import analyze from '../src/analyze';
 import compress from '../src/compress';
-import { CompressPdfError } from '../src/types';
+import split from '../src/split';
+import { CompressPdfError, type Options } from '../src/types';
 import {
   loadNativeBinding,
   type NativeBinding,
@@ -35,11 +37,12 @@ if (outArg) {
   return bin;
 }
 
-function fakeBinding(
-  impl?: NativeBinding['compress']
-): NativeBinding & { compress: ReturnType<typeof vi.fn> } {
+const FOUND = { pages: 10, images: 0, fonts: 2, maxImageDpi: null };
+
+function fakeBinding(impl?: NativeBinding['compress']) {
   return {
-    compress: vi.fn(
+    analyze: vi.fn<NativeBinding['analyze']>(async () => FOUND),
+    compress: vi.fn<NativeBinding['compress']>(
       impl ??
         (async () => ({
           // A new Buffer each time: compress() adds properties to it.
@@ -71,30 +74,145 @@ afterEach(() => {
 });
 
 describe('nativeBlocker', () => {
-  it('accepts the default options for one input', () => {
-    expect(nativeBlocker({}, 1)).toBeUndefined();
-    expect(nativeBlocker({ resolution: 'screen' }, 1)).toBeUndefined();
-    expect(nativeBlocker({ resolution: 'printer' }, 1)).toBeUndefined();
+  it('accepts everything but PDF/A and very old versions', () => {
+    expect(nativeBlocker({})).toBeUndefined();
+    expect(
+      nativeBlocker({
+        pdfPassword: 'x',
+        pages: '1-2',
+        targetSize: 1000,
+        stripMetadata: true,
+        sanitize: true,
+        setMetadata: { title: 't' },
+        compatibilityLevel: 1.4,
+        resolution: 'auto',
+      })
+    ).toBeUndefined();
+    expect(nativeBlocker({ pdfa: '2b' })).toBe('pdfa');
+    expect(nativeBlocker({ compatibilityLevel: 1.3 })).toBe(
+      'compatibilityLevel under 1.4'
+    );
+  });
+});
+
+/** Settings of every call to the addon for these options. */
+async function settingsFor(
+  options: Options,
+  sizes: number[] = [1]
+): Promise<unknown[]> {
+  const { pdf } = setup();
+  const left = [...sizes];
+  const binding = fakeBinding(async () => ({
+    data: Buffer.alloc(left.shift() ?? 1),
+    stats: { byteDeduped: 0, pixelDeduped: 0, imagesTotal: 0, recompressed: 0 },
+  }));
+  setNativeBindingForTests(binding);
+  await compress(pdf, { engine: 'native', ...options });
+  return binding.compress.mock.calls.map((call) => call[1]);
+}
+
+describe('options of the native engine', () => {
+  it.each<[Options, object]>([
+    [{}, { dpi: 100, quality: 60 }],
+    [{ resolution: 'printer' }, { quality: 80 }],
+    [{ resolution: 'prepress' }, { quality: 90, embeddedFontsOnly: true }],
+    [{ resolution: 'default' }, { quality: 90, keepResolution: true }],
+    [{ pdfPassword: 'pw' }, { password: 'pw', keepPassword: true }],
+    [
+      { pdfPassword: 'pw', removePasswordAfterCompression: true },
+      { password: 'pw', keepPassword: false },
+    ],
+    [{ pages: '3-1, 5' }, { pages: [3, 2, 1, 5] }],
+    [{ compatibilityLevel: 1.7 }, { compatibilityLevel: 1.7 }],
+    [{ stripMetadata: true }, { stripMetadata: true }],
+    [
+      { sanitize: true, setMetadata: { title: 'ção' } },
+      { sanitize: true, title: 'ção' },
+    ],
+  ])('passes %o on', async (options, expected) => {
+    const [settings] = await settingsFor(options);
+    expect(settings).toMatchObject(expected);
   });
 
-  it.each([
-    [{ pdfa: '2b' as const }, 'pdfa'],
-    [{ pdfPassword: 'x' }, 'pdfPassword'],
-    [{ pages: '1-2' }, 'pages'],
-    [{ targetSize: 1000 }, 'targetSize'],
-    [{ stripMetadata: true }, 'stripMetadata'],
-    [{ sanitize: true }, 'sanitize'],
-    [{ setMetadata: { title: 't' } }, 'setMetadata'],
-    [{ compatibilityLevel: 1.5 }, 'compatibilityLevel'],
-    [{ resolution: 'auto' as const }, 'resolution auto'],
-    [{ resolution: 'prepress' as const }, 'resolution prepress'],
-    [{ resolution: 'default' as const }, 'resolution default'],
-  ])('sends %o to Ghostscript', (options, reason) => {
-    expect(nativeBlocker(options, 1)).toBe(reason);
+  it('resolution auto: picks the preset from the content', async () => {
+    // Fonts and no images: vector, so `printer`.
+    const [settings] = await settingsFor({ resolution: 'auto' });
+    expect(settings).toEqual({ dpi: 100, quality: 80 });
   });
 
-  it('sends more than one input to Ghostscript', () => {
-    expect(nativeBlocker({}, 2)).toBe('more than one input');
+  it('targetSize: steps down and stops at the first fit', async () => {
+    const settings = await settingsFor({ targetSize: 20 }, [90, 50, 20, 10]);
+    expect(settings).toHaveLength(3);
+    expect(settings[2]).toMatchObject({ dpi: 72, quality: 50 });
+  });
+
+  it('targetSize: returns the smallest result when none fits', async () => {
+    const { pdf } = setup();
+    const sizes = [90, 40, 60, 70, 80, 85];
+    setNativeBindingForTests(
+      fakeBinding(async () => ({
+        data: Buffer.alloc(sizes.shift() ?? 99),
+        stats: {
+          byteDeduped: 0,
+          pixelDeduped: 0,
+          imagesTotal: 0,
+          recompressed: 0,
+        },
+      }))
+    );
+    const result = await compress(pdf, { engine: 'native', targetSize: 5 });
+    expect(result.compressedSize).toBe(40);
+    expect(sizes).toHaveLength(0);
+  });
+
+  it('explains a page past the end like Ghostscript does', async () => {
+    const { pdf } = setup();
+    const binding = fakeBinding(async () => {
+      throw new Error('COMPRESS_PDF_PAGES: 4');
+    });
+    setNativeBindingForTests(binding);
+    await expect(
+      compress(pdf, { engine: 'auto', pages: '1-500000000' })
+    ).rejects.toThrow('pages goes past the end of the PDF (4 pages)');
+    // The huge range was never built.
+    expect(binding.compress.mock.calls[0][1]?.pages).toHaveLength(1);
+  });
+
+  it('joins inputs and falls back with the bytes of each stream', async () => {
+    const { pdf, gs, input } = setup();
+    const binding = fakeBinding();
+    setNativeBindingForTests(binding);
+    const files = () => [pdf, Readable.from([input])];
+
+    const joined = await compress(files(), { engine: 'native' });
+    expect(binding.compress.mock.calls[0][0]).toEqual([input, input]);
+    expect(joined.originalSize).toBe(2 * input.length);
+
+    binding.compress.mockRejectedValue(new Error('COMPRESS_PDF_NATIVE: no'));
+    const result = await compress(files(), { engine: 'auto', gsModule: gs });
+    expect(result.engine).toBe('ghostscript');
+    expect(result.originalSize).toBe(2 * input.length);
+  });
+
+  it('analyzes and splits without Ghostscript', async () => {
+    const { dir, pdf } = setup();
+    const binding = fakeBinding();
+    setNativeBindingForTests(binding);
+    const gsModule = path.join(dir, 'there-is-no-gs');
+
+    const found = await analyze(pdf, { engine: 'native', gsModule });
+    expect(found).toMatchObject({ pages: 10, fonts: 2, kind: 'vector' });
+
+    const { files } = await split(pdf, {
+      engine: 'native',
+      gsModule,
+      pages: '9-10',
+      output: path.join(dir, 'page-%d.pdf'),
+    });
+    expect(files.map((file) => path.basename(file))).toEqual([
+      'page-9.pdf',
+      'page-10.pdf',
+    ]);
   });
 });
 
@@ -135,8 +253,8 @@ describe('engine option', () => {
     expect(result.engine).toBe('native');
     expect(result.originalSize).toBe(input.length);
     expect(result.compressedSize).toBe(NATIVE_OUT.length);
-    const [bytes, opts] = binding.compress.mock.calls[0];
-    expect(Buffer.from(bytes)).toEqual(input);
+    const [inputs, opts] = binding.compress.mock.calls[0];
+    expect(inputs).toEqual([input]);
     expect(opts).toEqual({ dpi: 72, quality: 50 });
   });
 
@@ -148,7 +266,7 @@ describe('engine option', () => {
     const result = await compress(pdf, {
       gsModule: gs,
       engine: 'auto',
-      stripMetadata: true,
+      compatibilityLevel: 1.3,
     });
 
     expect(binding.compress).not.toHaveBeenCalled();
@@ -207,7 +325,7 @@ describe('engine option', () => {
     } finally {
       writeFile.mockRestore();
     }
-    expect(Buffer.from(binding.compress.mock.calls[0][0])).toEqual(input);
+    expect(binding.compress.mock.calls[0][0]).toEqual([input]);
   });
 
   it('native: throws instead of falling back', async () => {
@@ -423,54 +541,78 @@ describe('engine option', () => {
 
 const realBinary = path.resolve(__dirname, '..', 'native', nativeBindingName());
 
-describe.skipIf(!fs.existsSync(realBinary))('real native binary', () => {
-  it('compresses the example PDF and keeps every page', async () => {
-    const example = path.resolve(
-      __dirname,
-      '..',
-      'examples',
-      'A17_FlightPlan.pdf'
-    );
-    const original = await parsePDF({ data: fs.readFileSync(example) });
+const example = (name: string): string =>
+  path.resolve(__dirname, '..', 'examples', name);
 
-    const result = await compress(example, { engine: 'native' });
+describe.skipIf(!fs.existsSync(realBinary))('real native binary', () => {
+  it('compresses the example PDF as much as Ghostscript, keeping its text', async () => {
+    const file = example('A17_FlightPlan.pdf');
+    const original = await parsePDF({ data: fs.readFileSync(file) });
+
+    const result = await compress(file, { engine: 'native' });
 
     expect(result.engine).toBe('native');
     expect(result.subarray(0, 5).toString()).toBe('%PDF-');
-    expect(result.compressedSize).toBeLessThanOrEqual(result.originalSize);
+    // Ghostscript needs about 35 s for 0.39 of the original.
+    expect(result.compressionRatio).toBeLessThan(0.42);
     const parsed = await parsePDF({ data: result });
     expect(parsed.numpages).toBe(original.numpages);
+    expect(parsed.text).toBe(original.text);
+  }, 60000);
+
+  it('opens a protected PDF, picks pages and protects the result', async () => {
+    const pdfPassword = 'a17';
+    const options = { engine: 'native', pdfPassword, pages: '5,1-2' } as const;
+    const file = example('A17_FlightPlan-protected.pdf');
+
+    const locked = await compress(file, options);
+    await expect(parsePDF({ data: locked })).rejects.toThrow();
+    const read = await parsePDF({ data: locked, password: pdfPassword });
+    expect(read.numpages).toBe(3);
+
+    const open = await compress(file, {
+      ...options,
+      removePasswordAfterCompression: true,
+    });
+    expect((await parsePDF({ data: open })).numpages).toBe(3);
   });
 
-  it('auto: falls back to Ghostscript on an encrypted PDF', async () => {
-    // Load the real addon: it reports the file as encrypted.
-    setNativeBindingForTests(undefined);
-    const protectedPdf = path.resolve(
-      __dirname,
-      '..',
-      'examples',
-      'A17_FlightPlan-protected.pdf'
-    );
+  it('auto: leaves a wrong password to Ghostscript', async () => {
     const { dir } = setup();
-    const result = await compress(protectedPdf, {
+    const result = await compress(example('A17_FlightPlan-protected.pdf'), {
       engine: 'auto',
+      pdfPassword: 'wrong',
       gsModule: writeFakeGs(dir, GS_OUT),
     });
     expect(result.engine).toBe('ghostscript');
   });
 
+  it('joins files and reports what is in them', async () => {
+    const engine = 'native';
+    const part = await compress(example('A17_FlightPlan.pdf'), {
+      engine,
+      pages: '1-3',
+      setMetadata: { title: 'Relatório ção' },
+    });
+    const joined = await compress([part, part], { engine });
+    expect(await analyze(joined, { engine })).toMatchObject({
+      pages: 6,
+      kind: 'scanned',
+    });
+  });
+
   it('leaves the thread pool of Node free while it works', async () => {
-    const example = path.resolve(__dirname, '../examples/A17_FlightPlan.pdf');
-    const bytes = fs.readFileSync(example);
+    const file = example('A17_FlightPlan.pdf');
+    const bytes = fs.readFileSync(file);
     const binding = loadNativeBinding();
     // As many jobs as the pool has threads. If they ran there, the file
     // lookup could only finish after one of them.
     const jobs = Array.from({ length: 4 }, () =>
-      binding!.compress(bytes, { dpi: 100, quality: 60 }).then(() => 'job')
+      binding!.compress([bytes], { dpi: 100, quality: 60 }).then(() => 'job')
     );
-    const lookup = fs.promises.stat(example).then(() => 'lookup');
+    const lookup = fs.promises.stat(file).then(() => 'lookup');
 
     expect(await Promise.race([...jobs, lookup])).toBe('lookup');
     await Promise.all(jobs);
-  });
+  }, 60000);
 });

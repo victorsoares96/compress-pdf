@@ -11,8 +11,11 @@
 //!      only if smaller.
 //!   6. Re-deflate other streams at level 9, prune, write object streams.
 //!
-//! Not handled (the JS layer routes these to Ghostscript): CMYK/Indexed/Lab,
-//! JBIG2/CCITT/JPX, image masks, /Decode arrays, non-8-bit images, encryption.
+//! 1-bit images have a path of their own, see `bilevel`. Opening, joining and
+//! picking pages, metadata, version and encryption are in `document`.
+//!
+//! Left as they are in the output: CMYK, Indexed, Lab and JPEG 2000 images,
+//! 8-bit images with a /Decode array, and 2, 4 and 16-bit images.
 //! Damaged files and files past the work limits below are refused with an
 //! error, so the caller can use Ghostscript instead.
 
@@ -32,19 +35,24 @@ use image::{ImageFormat, ImageReader};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use lopdf::{
     xref::{XrefEntry, XrefRecovery},
-    DecompressError, Dictionary, Document, LoadOptions, Object, ObjectId, SaveOptions, Stream,
+    DecompressError, Dictionary, Document, Object, ObjectId, SaveOptions, Stream,
 };
 use rayon::prelude::*;
 
-const MIN_PIXELS: u64 = 64 * 64;
+use crate::{
+    bilevel,
+    document::{self, Metadata},
+};
+
+pub(crate) const MIN_PIXELS: u64 = 64 * 64;
 const DOWNSAMPLE_THRESHOLD: f32 = 1.5;
 const MAX_FORM_DEPTH: usize = 8;
 
 const MIB: u64 = 1024 * 1024;
 /// Largest decoded object or cross-reference stream.
-const MAX_OBJECT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_OBJECT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Largest decoded image; the `image` crate has the same limit for JPEG.
-const MAX_IMAGE_BYTES: u64 = 512 * MIB;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 512 * MIB;
 /// Largest decoded content stream (page or form).
 const MAX_CONTENT_BYTES: u64 = 256 * MIB;
 /// Decoded content held at once by the placement scan, over all threads.
@@ -64,16 +72,27 @@ type Matrix = [f32; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// Engine settings (the JS layer maps presets to these).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Target image resolution at placed size.
-    pub dpi: f32,
+    /// Target image resolution at placed size. `None` keeps the resolution.
+    pub dpi: Option<f32>,
     /// JPEG quality 1-100.
     pub quality: u8,
     /// Bytes of decoded pixels held at once across worker threads.
     pub mem_budget: u64,
     /// false = lossless only (dedupe + deflate + object streams).
     pub images: bool,
+    /// Password that opens the input.
+    pub password: Option<String>,
+    /// Protect the output with `password`.
+    pub keep_password: bool,
+    /// PDF version of the output. `None` keeps the newest of input and 1.5.
+    pub version: Option<f32>,
+    /// Pages to keep, 1-based, in output order.
+    pub pages: Option<Vec<u32>>,
+    pub metadata: Metadata,
+    /// Refuse a document with fonts that are not in the file.
+    pub embedded_fonts_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,22 +137,22 @@ impl Job<'_> {
     }
 }
 
-struct Encoded {
-    id: ObjectId,
-    width: u32,
-    height: u32,
-    bytes: Vec<u8>,
-    filter: &'static [u8],
+pub(crate) struct Encoded {
+    pub id: ObjectId,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub filter: &'static [u8],
 }
 
 /// Counting semaphore over bytes of decoded pixels held at once.
-struct Budget {
+pub(crate) struct Budget {
     used: Mutex<u64>,
     freed: Condvar,
     cap: u64,
 }
 
-struct Lease<'a> {
+pub(crate) struct Lease<'a> {
     budget: &'a Budget,
     bytes: u64,
 }
@@ -144,7 +163,7 @@ impl Budget {
     }
 
     /// Blocks until `bytes` fit. An image larger than the whole cap runs alone.
-    fn lease(&self, bytes: u64) -> Lease<'_> {
+    pub fn lease(&self, bytes: u64) -> Lease<'_> {
         let bytes = bytes.min(self.cap);
         let mut used = self.used.lock().unwrap();
         while *used + bytes > self.cap {
@@ -174,22 +193,22 @@ pub struct Stats {
 
 // ---------------------------------------------------------------- helpers
 
-fn deref<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+pub(crate) fn deref<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
     match obj {
         Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
         _ => obj,
     }
 }
 
-fn name<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn name<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a [u8]> {
     deref(doc, dict.get(key).ok()?).as_name().ok()
 }
 
-fn int(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
+pub(crate) fn int(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
     deref(doc, dict.get(key).ok()?).as_i64().ok()
 }
 
-fn is_image(doc: &Document, stream: &Stream) -> bool {
+pub(crate) fn is_image(doc: &Document, stream: &Stream) -> bool {
     name(doc, &stream.dict, b"Subtype") == Some(b"Image")
 }
 
@@ -340,7 +359,7 @@ fn xobject_id(doc: &Document, resources: &[&Dictionary], key: &[u8]) -> Option<O
     })
 }
 
-type Placements = HashMap<ObjectId, (f32, f32)>;
+pub(crate) type Placements = HashMap<ObjectId, (f32, f32)>;
 
 fn is_space(b: u8) -> bool {
     matches!(b, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
@@ -722,7 +741,16 @@ fn color_space(doc: &Document, dict: &Dictionary) -> Option<ColorSpace> {
     }
 }
 
-fn filters(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
+/// Samples per pixel, when that is certain.
+pub(crate) fn color_space_channels(doc: &Document, dict: &Dictionary) -> Option<u64> {
+    if let Some(color) = color_space(doc, dict) {
+        return Some(color.channels());
+    }
+    let items = deref(doc, dict.get(b"ColorSpace").ok()?).as_array().ok()?;
+    matches!(deref(doc, items.first()?).as_name().ok()?, b"Indexed" | b"I" | b"Separation").then_some(1)
+}
+
+pub(crate) fn filters(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
     match dict.get(b"Filter").map(|o| deref(doc, o)) {
         Ok(Object::Name(n)) => vec![n.clone()],
         Ok(Object::Array(items)) => items
@@ -759,8 +787,7 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
         let dict = &stream.dict;
         let mut skip = |reason| *stats.skipped.entry(reason).or_default() += 1;
 
-        if matches!(dict.get(b"ImageMask").map(|o| deref(doc, o)), Ok(Object::Boolean(true))) {
-            skip("image mask");
+        if bilevel::is_bilevel(doc, dict) {
             continue;
         }
         if dict.has(b"Decode") {
@@ -802,7 +829,7 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
             [b"DCTDecode"] => Source::Jpeg,
             [] | [b"FlateDecode"] => Source::Raw,
             _ => {
-                skip("filter (JBIG2/CCITT/JPX/chain)");
+                skip("filter (JPX/chain)");
                 continue;
             }
         };
@@ -861,12 +888,19 @@ fn pixel_key(job: &Job, budget: &Budget) -> Option<u64> {
     Some(h.finish())
 }
 
-/// Scale factor (< 1) to bring the image down to `dpi` at its placed size, or
-/// `None` when that size is unknown or the image is not over-resolved enough.
-fn downsample_scale(width: u32, height: u32, placed: Option<(f32, f32)>, dpi: f32) -> Option<f32> {
+/// Pixel size that brings an image down to `dpi` at its placed size, or `None`
+/// when that size is unknown or the image is not over-resolved by `threshold`.
+pub(crate) fn downsample_size(
+    width: u32,
+    height: u32,
+    placed: Option<(f32, f32)>,
+    dpi: f32,
+    threshold: f32,
+) -> Option<(u32, u32)> {
     let (w_in, h_in) = placed.filter(|(w, h)| *w > 0.0 && *h > 0.0)?;
-    let needed = (w_in * dpi / width as f32).max(h_in * dpi / height as f32);
-    (needed * DOWNSAMPLE_THRESHOLD < 1.0).then_some(needed)
+    let scale = (w_in * dpi / width as f32).max(h_in * dpi / height as f32);
+    let scaled = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+    (scale * threshold < 1.0).then(|| (scaled(width), scaled(height)))
 }
 
 /// Screenshots, diagrams, logos: mostly runs of one exact color, with hard
@@ -935,9 +969,8 @@ fn encode(job: &Job, placed: Option<(f32, f32)>, opts: &Options, budget: &Budget
     let (mut width, mut height) = (job.width, job.height);
     let lossless =
         job.soft_mask || (matches!(job.source, Source::Raw) && is_flat_art(&pixels, job.width, job.color));
-    if let Some(scale) = downsample_scale(width, height, placed, opts.dpi) {
-        let nw = ((width as f32 * scale).round() as u32).max(1);
-        let nh = ((height as f32 * scale).round() as u32).max(1);
+    let smaller = opts.dpi.and_then(|dpi| downsample_size(width, height, placed, dpi, DOWNSAMPLE_THRESHOLD));
+    if let Some((nw, nh)) = smaller {
         pixels = resize(pixels, width, height, nw, nh, job.color)?;
         (width, height) = (nw, nh);
     }
@@ -965,6 +998,7 @@ type Group = (usize, Vec<usize>, Option<(f32, f32)>);
 fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) -> Result<(), Error> {
     let budget = Budget::new(opts.mem_budget);
     let (placements, soft_masks) = image_placements(doc)?;
+    let one_bit = bilevel::recompress(doc, &placements, opts.dpi, &budget);
     let jobs = collect_jobs(doc, &soft_masks, stats);
 
     let keys: Vec<Option<u64>> = jobs.par_iter().map(|job| pixel_key(job, &budget)).collect();
@@ -1005,9 +1039,9 @@ fn process_images(doc: &mut Document, opts: &Options, stats: &mut Stats) -> Resu
     drop(jobs);
 
     stats.pixel_deduped = remap.len();
-    stats.recompressed = encoded.iter().filter(|e| e.is_some()).count();
+    stats.recompressed = encoded.iter().filter(|e| e.is_some()).count() + one_bit.len();
     *stats.skipped.entry("not smaller after re-encode").or_default() += not_smaller;
-    for enc in encoded.into_iter().flatten() {
+    for enc in encoded.into_iter().flatten().chain(one_bit) {
         apply(doc, enc);
     }
     merge_objects(doc, &remap);
@@ -1080,8 +1114,10 @@ fn recompress_streams(doc: &mut Document) -> i64 {
 
 #[derive(Debug)]
 pub enum Error {
-    /// Encrypted input: not supported natively.
+    /// Encrypted input, and the password is missing or wrong.
     Encrypted,
+    /// A page was asked for that the document, with this many pages, lacks.
+    Pages(usize),
     /// lopdf could not read or write the document, or it is damaged or too
     /// complex to process safely.
     Pdf(String),
@@ -1090,7 +1126,8 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Encrypted => write!(f, "encrypted PDF"),
+            Error::Encrypted => write!(f, "encrypted PDF: the password is missing or wrong"),
+            Error::Pages(count) => write!(f, "{count}"),
             Error::Pdf(message) => write!(f, "{message}"),
         }
     }
@@ -1098,7 +1135,7 @@ impl std::fmt::Display for Error {
 
 /// Refuse a file that lopdf could only read in part. Loading skips objects it
 /// cannot parse, and writing the rest would silently lose content.
-fn check_complete(doc: &Document) -> Result<(), Error> {
+pub(crate) fn check_complete(doc: &Document) -> Result<(), Error> {
     fn missing(doc: &Document, obj: &Object) -> Option<ObjectId> {
         match obj {
             Object::Reference(id) => {
@@ -1130,28 +1167,98 @@ fn check_complete(doc: &Document) -> Result<(), Error> {
     }
 }
 
-/// Compress a whole PDF held in memory. Returns the new file and stats.
-pub fn compress(input: &[u8], opts: &Options) -> Result<(Vec<u8>, Stats), Error> {
-    let load_options = LoadOptions { max_decompressed_size: Some(MAX_OBJECT_STREAM_BYTES), ..LoadOptions::default() };
-    let mut doc = Document::load_mem_with_options(input, load_options).map_err(|e| Error::Pdf(format!("load: {e}")))?;
-    if doc.trailer.has(b"Encrypt") {
-        return Err(Error::Encrypted);
+/// Names of the fonts that `wanted` picks.
+fn fonts(doc: &Document, wanted: impl Fn(&Dictionary) -> bool) -> HashSet<Vec<u8>> {
+    doc.objects
+        .values()
+        .filter_map(|obj| obj.as_dict().ok())
+        .filter(|dict| name(doc, dict, b"Type") == Some(b"Font") && wanted(dict))
+        .map(|dict| name(doc, dict, b"BaseFont").unwrap_or_default().to_vec())
+        .collect()
+}
+
+fn is_descendant_font(doc: &Document, font: &Dictionary) -> bool {
+    matches!(name(doc, font, b"Subtype"), Some(b"CIDFontType0" | b"CIDFontType2"))
+}
+
+/// Whether the glyphs of a font come from the reader's machine.
+fn is_missing_font(doc: &Document, font: &Dictionary) -> bool {
+    if matches!(name(doc, font, b"Subtype"), Some(b"Type0" | b"Type3")) {
+        return false;
     }
-    // Unused objects first: damage in them does not matter.
-    doc.prune_objects();
-    check_complete(&doc)?;
+    let descriptor = font.get(b"FontDescriptor").ok().and_then(|o| deref(doc, o).as_dict().ok());
+    !descriptor.is_some_and(|d| [&b"FontFile"[..], b"FontFile2", b"FontFile3"].iter().any(|key| d.has(key)))
+}
+
+pub struct Analysis {
+    pub pages: usize,
+    /// Images, not counting the masks of other images.
+    pub images: usize,
+    pub fonts: usize,
+    pub max_image_dpi: Option<f32>,
+}
+
+/// What a PDF is made of.
+pub fn analyze(input: &[u8], password: Option<&str>) -> Result<Analysis, Error> {
+    let doc = document::open(input, password)?;
+    let (placed, _) = image_placements(&doc)?;
+    let images: HashMap<ObjectId, &Stream> = doc
+        .objects
+        .iter()
+        .filter_map(|(id, obj)| Some((*id, obj.as_stream().ok()?)))
+        .filter(|(_, stream)| is_image(&doc, stream))
+        .collect();
+    let masks: HashSet<ObjectId> = images
+        .values()
+        .flat_map(|stream| [&b"SMask"[..], b"Mask"].map(|key| stream.dict.get(key).and_then(Object::as_reference)))
+        .flatten()
+        .collect();
+    let dpi = images.iter().filter(|(id, _)| !masks.contains(id)).filter_map(|(id, stream)| {
+        let (w, h) = placed.get(id).filter(|(w, h)| *w > 0.0 && *h > 0.0)?;
+        let (width, height) = (int(&doc, &stream.dict, b"Width")?, int(&doc, &stream.dict, b"Height")?);
+        Some((width as f32 / w).max(height as f32 / h))
+    });
+    Ok(Analysis {
+        pages: doc.get_pages().len(),
+        images: images.keys().filter(|id| !masks.contains(id)).count(),
+        fonts: fonts(&doc, |font| !is_descendant_font(&doc, font)).len(),
+        max_image_dpi: dpi.reduce(f32::max),
+    })
+}
+
+/// Compress PDFs held in memory, joined in order when there are several.
+/// Returns the new file and stats.
+pub fn compress(inputs: &[&[u8]], opts: &Options) -> Result<(Vec<u8>, Stats), Error> {
+    let password = opts.password.as_deref();
+    let docs = inputs.iter().map(|input| document::open(input, password)).collect::<Result<Vec<_>, _>>()?;
+    let permissions = docs.iter().find_map(|doc| doc.encryption_state.as_ref()).map(|state| state.permissions());
+    let mut doc = document::merge(docs)?;
+    if let Some(pages) = &opts.pages {
+        document::select_pages(&mut doc, pages)?;
+        doc.prune_objects();
+    }
+    if opts.embedded_fonts_only {
+        if let Some(font) = fonts(&doc, |font| is_missing_font(&doc, font)).into_iter().next() {
+            return Err(Error::Pdf(format!("font {} is not in the file", String::from_utf8_lossy(&font))));
+        }
+    }
     let mut stats = Stats { byte_deduped: dedupe_bytes(&mut doc), ..Stats::default() };
     if opts.images {
         process_images(&mut doc, opts, &mut stats)?;
     }
+    document::set_metadata(&mut doc, &opts.metadata);
     doc.delete_zero_length_streams();
     doc.prune_objects();
     stats.flate_saved = recompress_streams(&mut doc);
 
-    let mut save_options = SaveOptions::builder().use_object_streams(true).use_xref_streams(true).build();
+    let modern = document::set_version(&mut doc, opts.version)?;
+    if let (true, Some(password)) = (opts.keep_password, password) {
+        document::protect(&mut doc, password, permissions, opts.version)?;
+    }
+    let mut save_options = SaveOptions::builder().use_object_streams(modern).use_xref_streams(modern).build();
     save_options.object_stream_config.compression_level = 9;
     save_options.object_stream_config.max_objects_per_stream = 200;
-    let mut out = Vec::with_capacity(input.len() / 4);
+    let mut out = Vec::with_capacity(inputs.iter().map(|input| input.len()).sum::<usize>() / 4);
     doc.save_with_options(&mut out, save_options)
         .map_err(|e| Error::Pdf(format!("save: {e}")))?;
     Ok((out, stats))

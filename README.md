@@ -1,6 +1,6 @@
 # compress-pdf
 
-Compress PDF files with Ghostscript. Requires Node.js 20 or newer.
+Compress PDF files with Ghostscript or a faster native engine. Requires Node.js 20 or newer.
 
 ## Installation
 
@@ -35,6 +35,8 @@ const result = await compress('input.pdf', {
 | `compatibilityLevel`             | PDF version from `1.0` to `2.0`. Default: `1.4`. With `pdfa`, an omitted level becomes `1.4` for `1b` and `1.7` for `2b` or `3b`. |
 | `pdfa`                           | `1b`, `2b`, or `3b`. Writes PDF/A in the same pass and converts color to RGB.                                                     |
 | `imageQuality`                   | Image DPI from `1` to `600`. Default: `100`.                                                                                      |
+| `engine`                         | `ghostscript`, `auto`, or `native`. Default: `ghostscript`. See [Native engine](#native-engine).                                  |
+| `nativeMaxBytes`                 | Largest input for the native engine in `auto`, in bytes. Default: 100 MiB.                                                        |
 | `gsModule`                       | Path to the Ghostscript binary.                                                                                                   |
 | `pdfPassword`                    | Password for a protected PDF.                                                                                                     |
 | `removePasswordAfterCompression` | Drop password protection from the output.                                                                                         |
@@ -186,6 +188,7 @@ Options:
   --compatibilityLevel <n>      PDF compatibility level (default: 1.4)
   --pdfa <level>                Write PDF/A in the same pass: 1b, 2b, or 3b
   --imageQuality <n>            Image resolution in DPI, 1-600 (default: 100)
+  --engine <name>               ghostscript | auto | native (default: ghostscript)
   --gsModule <path>             Ghostscript binary, for example /usr/bin/gs
   --pdfPassword <pass>          Password for a protected PDF. Prefer COMPRESS_PDF_PASSWORD
   --removePasswordAfterCompression
@@ -246,6 +249,42 @@ import { compressPdf } from 'compress-pdf/next';
 
 export const POST = compressPdf({ resolution: 'ebook' });
 ```
+
+## Native engine
+
+A second engine, written in Rust, runs inside the Node process and needs no Ghostscript.
+
+```ts
+await compress('input.pdf', { engine: 'auto' });
+```
+
+- `auto` uses it when it can, and Ghostscript otherwise.
+- `native` never uses Ghostscript and throws when it would be needed.
+
+The package has it for Linux (x64 and arm64, glibc 2.31 or newer, or musl), macOS (x64 and arm64), and Windows (x64).
+
+On the 618-page scan in `examples`, it takes 3 seconds and writes 8.0 MB. Ghostscript takes 35 seconds and writes 8.1 MB.
+
+Ghostscript is still needed for:
+
+- `pdfa`.
+- A `compatibilityLevel` under 1.4, or older than the features the file uses.
+- `prepress` when a font is not in the file.
+- Damaged files.
+
+What is different in the output:
+
+- The PDF version stays as it is, 1.5 at least, unless you set `compatibilityLevel`.
+- Producer and dates stay, except with `sanitize`.
+- A kept password uses AES-256, or AES-128 when `compatibilityLevel` is under 1.7.
+- Black and white scans keep twice the DPI of `imageQuality`, so text stays readable.
+- CMYK, indexed, and JPEG 2000 images are not recompressed.
+- Joined files, or a list of `pages`, lose accessibility tags and page labels. A list of `pages` also loses bookmarks.
+
+| Variable                        | Effect                                                               |
+| ------------------------------- | -------------------------------------------------------------------- |
+| `COMPRESS_PDF_NATIVE_PATH`      | Path to a `.node` file to use instead.                               |
+| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by native compressions running at once. Default: 1024. |
 
 ## Ghostscript
 

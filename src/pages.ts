@@ -65,6 +65,14 @@ function farthestPage(part: string): number {
   return start > end ? start : end;
 }
 
+/** Highest page number in a canonical list, without expanding it. */
+export function farthestPageIn(list: string): number {
+  return list
+    .split(',')
+    .map(farthestPage)
+    .reduce((a, b) => Math.max(a, b), 0);
+}
+
 export function assertPagesWithin(list: string, count: number): void {
   const tooFar = list
     .split(',')

@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 import { ByteSemaphore } from './byte-semaphore';
+import { assertPagesWithin, expandPages, farthestPageIn } from './pages';
 import { bytesFrom } from './pdf-source';
 import {
   CompressPdfError,
@@ -15,16 +16,37 @@ import {
   type ResolutionSetting,
 } from './types';
 
+type NativeSettings = {
+  dpi?: number;
+  quality?: number;
+  memoryBudgetMb?: number;
+  lossless?: boolean;
+  keepResolution?: boolean;
+  password?: string;
+  keepPassword?: boolean;
+  compatibilityLevel?: number;
+  pages?: number[];
+  stripMetadata?: boolean;
+  sanitize?: boolean;
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  embeddedFontsOnly?: boolean;
+};
+
+export type NativeAnalysis = {
+  pages: number;
+  images: number;
+  fonts: number;
+  maxImageDpi?: number | null;
+};
+
 /** Shape of the napi-rs addon built from `native/`. */
 export type NativeBinding = {
   compress(
-    input: Buffer,
-    options?: {
-      dpi?: number;
-      quality?: number;
-      memoryBudgetMb?: number;
-      lossless?: boolean;
-    }
+    inputs: Buffer[],
+    options?: NativeSettings
   ): Promise<{
     data: Buffer;
     stats: {
@@ -34,6 +56,7 @@ export type NativeBinding = {
       recompressed: number;
     };
   }>;
+  analyze(input: Buffer, password?: string): Promise<NativeAnalysis>;
 };
 
 export const DEFAULT_NATIVE_MAX_BYTES = 100 * 1024 * 1024;
@@ -41,14 +64,29 @@ export const DEFAULT_NATIVE_MAX_BYTES = 100 * 1024 * 1024;
 /**
  * JPEG quality per preset. `ebook` = 60 matches Ghostscript's /ebook PSNR on
  * the image-heavy benchmark sample; the others keep the same spacing.
- * Presets missing here (`prepress`, `default`) stay on Ghostscript: they
- * also change color and font handling the native engine does not do.
  */
-const PRESET_QUALITY: Partial<Record<Resolution, number>> = {
+const PRESET_QUALITY: Record<Resolution, number> = {
   screen: 50,
   ebook: 60,
   printer: 80,
+  prepress: 90,
+  default: 90,
 };
+
+/** Oldest version the addon writes: JBIG2 images need PDF 1.4. */
+const MIN_COMPATIBILITY_LEVEL = 1.4;
+
+/** No real PDF has more pages; a longer list is not worth building. */
+const MAX_PAGES = 1_000_000;
+
+/** Steps down from the caller's settings when looking for `targetSize`. */
+const TARGET_SIZE_STEPS = [
+  { dpi: 100, quality: 50 },
+  { dpi: 72, quality: 50 },
+  { dpi: 72, quality: 40 },
+  { dpi: 50, quality: 40 },
+  { dpi: 50, quality: 30 },
+];
 
 /**
  * Peak memory of the native engine is about 1.5-3x the input (the whole
@@ -131,24 +169,15 @@ export function resetNativeSemaphoreForTests(): void {
 
 /**
  * Why these options cannot use the native engine, or undefined if they can.
- * Pure: looks only at the options and the number of inputs.
+ * Pure: looks only at the options.
  */
-export function nativeBlocker(
-  options: Options,
-  inputCount: number
-): string | undefined {
-  if (inputCount !== 1) return 'more than one input';
+export function nativeBlocker(options: Options): string | undefined {
   if (options.pdfa) return 'pdfa';
-  if (options.pdfPassword) return 'pdfPassword';
-  if (options.pages !== undefined) return 'pages';
-  if (options.targetSize !== undefined) return 'targetSize';
-  if (options.stripMetadata) return 'stripMetadata';
-  if (options.sanitize) return 'sanitize';
-  if (options.setMetadata) return 'setMetadata';
-  if (options.compatibilityLevel !== undefined) return 'compatibilityLevel';
-  const resolution: ResolutionSetting = options.resolution ?? 'ebook';
-  if (resolution === 'auto' || PRESET_QUALITY[resolution] === undefined) {
-    return `resolution ${resolution}`;
+  if (
+    options.compatibilityLevel !== undefined &&
+    options.compatibilityLevel < MIN_COMPATIBILITY_LEVEL
+  ) {
+    return `compatibilityLevel under ${MIN_COMPATIBILITY_LEVEL}`;
   }
   return undefined;
 }
@@ -162,18 +191,23 @@ type NativeRun = {
   /** Milliseconds for reading, waiting and compressing. 0 means no limit. */
   timeout: number;
   startTime: number;
+  /** Preset for `resolution: 'auto'`, once the PDF is known. */
+  presetFor(found: NativeAnalysis): Resolution;
 };
 
 /**
  * `done`: the native engine produced the result.
- * `fallback`: use Ghostscript. `source` replaces the input when the original
- * was a stream the native path already read.
+ * `fallback`: use Ghostscript. `sources` replaces the inputs: a stream that
+ * the native path already read comes back as bytes.
  */
 export type NativeOutcome =
   | { kind: 'done'; result: (Buffer & CompressResult) | CompressFileResult }
-  | { kind: 'fallback'; reason: string; source?: Buffer };
+  | { kind: 'fallback'; reason: string; sources?: PdfSource[] };
 
-function fail(engine: NativeRun['engine'], reason: string): NativeOutcome {
+function fail(
+  engine: NativeRun['engine'],
+  reason: string
+): { kind: 'fallback'; reason: string } {
   if (engine === 'native') {
     throw new CompressPdfError(`native engine cannot compress: ${reason}`);
   }
@@ -184,8 +218,8 @@ type NativeInput = {
   size: number;
   /** Load the bytes. A path is read only here, after memory is reserved. */
   read(): Promise<Buffer>;
-  /** Bytes already in memory, for the Ghostscript fallback. */
-  bytes?: Buffer;
+  /** What Ghostscript should get instead: a stream can be read only once. */
+  source: PdfSource;
 };
 
 async function openInput(source: PdfSource): Promise<NativeInput> {
@@ -194,13 +228,13 @@ async function openInput(source: PdfSource): Promise<NativeInput> {
       throw new CompressPdfError(`File not found: ${source}`);
     }
     const { size } = await fs.promises.stat(source);
-    return { size, read: () => fs.promises.readFile(source) };
+    return { size, source, read: () => fs.promises.readFile(source) };
   }
 
   // Streams can be read once: Ghostscript gets these bytes if the native
   // engine says no.
   const bytes = await bytesFrom(source);
-  return { size: bytes.length, bytes, read: async () => bytes };
+  return { size: bytes.length, source: bytes, read: async () => bytes };
 }
 
 type Deadline = {
@@ -267,38 +301,35 @@ function reservation(size: number, capacity: number): number {
   );
 }
 
+/** Errors of the addon that leave Ghostscript a chance. */
+function refusal(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^COMPRESS_PDF_(ENCRYPTED|NATIVE)/.test(message) ? message : undefined;
+}
+
 /**
- * Reserve memory, load the input and compress it. The reservation is held
+ * Reserve memory, load the inputs and work on them. The reservation is held
  * until the work really ends: a running native job cannot be interrupted.
  */
-async function runReserved(
-  binding: NativeBinding,
-  input: NativeInput,
-  settings: { dpi: number; quality?: number },
-  signal: AbortSignal
-): Promise<{ bytes: Buffer; data?: Buffer; refused?: string }> {
+async function runReserved<T>(
+  inputs: readonly NativeInput[],
+  signal: AbortSignal,
+  work: (bytes: Buffer[]) => Promise<T>
+): Promise<{ done: T } | { refused: string }> {
   const pool = nativeSemaphore();
-  const release = await pool.acquire(
-    reservation(input.size, pool.capacity),
-    signal
-  );
+  const size = inputs.reduce((total, input) => total + input.size, 0);
+  const release = await pool.acquire(reservation(size, pool.capacity), signal);
   try {
-    const bytes = await input.read();
+    const bytes = await Promise.all(inputs.map((input) => input.read()));
     signal.throwIfAborted();
-    if (bytes.length === 0) {
+    if (bytes.some((file) => file.length === 0)) {
       throw new CompressPdfError('the PDF is empty');
     }
     try {
-      const { data } = await binding.compress(bytes, settings);
-      return { bytes, data };
+      return { done: await work(bytes) };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        message.startsWith('COMPRESS_PDF_ENCRYPTED') ||
-        message.startsWith('COMPRESS_PDF_NATIVE')
-      ) {
-        return { bytes, refused: message };
-      }
+      const refused = refusal(error);
+      if (refused !== undefined) return { refused };
       throw error;
     }
   } finally {
@@ -306,9 +337,106 @@ async function runReserved(
   }
 }
 
+/** Page numbers for the addon. The engine checks them against the PDF. */
+function pageNumbers(list: string): number[] {
+  // A page far past any PDF is enough to get the page count back.
+  const farthest = farthestPageIn(list);
+  return farthest > MAX_PAGES ? [MAX_PAGES] : expandPages(list);
+}
+
+/** Everything but resolution and quality. */
+function documentSettings(options: Options): NativeSettings {
+  const { pdfPassword, setMetadata } = options;
+  return {
+    ...(pdfPassword && {
+      password: pdfPassword,
+      keepPassword: options.removePasswordAfterCompression !== true,
+    }),
+    ...(options.compatibilityLevel !== undefined && {
+      compatibilityLevel: options.compatibilityLevel,
+    }),
+    ...(options.pages !== undefined && { pages: pageNumbers(options.pages) }),
+    ...(options.stripMetadata && { stripMetadata: true }),
+    ...(options.sanitize && { sanitize: true }),
+    ...(setMetadata && {
+      title: setMetadata.title,
+      author: setMetadata.author,
+      subject: setMetadata.subject,
+      keywords: setMetadata.keywords,
+    }),
+  };
+}
+
+/** Image settings to try, in order. One entry unless `targetSize` is set. */
+function imageAttempts(
+  preset: Resolution,
+  dpi: number,
+  targetSize: number | undefined
+): NativeSettings[] {
+  const quality = PRESET_QUALITY[preset];
+  const first: NativeSettings = { dpi, quality };
+  // Like Ghostscript: `default` does not shrink images, and `prepress` is for
+  // print, where a font missing from the file is not acceptable.
+  if (preset === 'default') first.keepResolution = true;
+  if (preset === 'prepress') first.embeddedFontsOnly = true;
+  if (targetSize === undefined) return [first];
+  const smaller = TARGET_SIZE_STEPS.filter(
+    (step) =>
+      step.quality <= quality &&
+      (preset === 'default' || step.dpi <= dpi) &&
+      (step.dpi !== dpi || step.quality !== quality)
+  );
+  return [
+    first,
+    ...smaller.map((step) => ({ ...first, ...step, keepResolution: false })),
+  ];
+}
+
+type Compressed = {
+  data: Buffer;
+  /** Bytes of all inputs together. */
+  originalSize: number;
+  /** The first input: the only one, when it can be returned instead. */
+  original: Buffer;
+};
+
+async function compressBytes(
+  binding: NativeBinding,
+  bytes: Buffer[],
+  run: NativeRun,
+  signal: AbortSignal
+): Promise<Compressed> {
+  const { options } = run;
+  let preset = run.resolution;
+  if (preset === 'auto') {
+    preset = run.presetFor(
+      await binding.analyze(bytes[0], options.pdfPassword || undefined)
+    );
+  }
+  const shared = documentSettings(options);
+  const attempts = imageAttempts(preset, run.imageQuality, options.targetSize);
+  let smallest: Buffer | undefined;
+  // One after another: the first result that fits ends the search.
+  /* eslint-disable no-await-in-loop */
+  for (let index = 0; index < attempts.length; index += 1) {
+    signal.throwIfAborted();
+    const { data } = await binding.compress(bytes, {
+      ...shared,
+      ...attempts[index],
+    });
+    if (!smallest || data.length < smallest.length) smallest = data;
+    if (smallest.length <= (options.targetSize ?? Infinity)) break;
+  }
+  /* eslint-enable no-await-in-loop */
+  return {
+    data: smallest as Buffer,
+    original: bytes[0],
+    originalSize: bytes.reduce((total, file) => total + file.length, 0),
+  };
+}
+
 function finishResult(
-  original: Buffer,
-  compressed: Buffer,
+  { original, originalSize, data: compressed }: Compressed,
   options: Options,
   startTime: number
 ):
@@ -318,7 +446,6 @@ function finishResult(
     options.returnOriginalIfLarger === true &&
     compressed.length >= original.length;
   const chosen = useOriginal ? original : compressed;
-  const originalSize = original.length;
   const compressedSize = chosen.length;
   const meta = {
     originalSize,
@@ -348,18 +475,27 @@ function finishResult(
   return result as Buffer & CompressResult;
 }
 
-/**
- * Try the native engine. Throws only in `native` mode or on errors that
- * Ghostscript would hit too (missing file, abort, timeout).
- */
-export async function compressNative(run: NativeRun): Promise<NativeOutcome> {
-  const { options, engine } = run;
-  const blocker = nativeBlocker(
-    { ...options, resolution: run.resolution },
-    run.inputs.length
-  );
-  if (blocker) return fail(engine, blocker);
+type NativeJob<T> = {
+  inputs: readonly PdfSource[];
+  engine: Exclude<Engine, 'ghostscript'>;
+  maxBytes?: number;
+  timeout: number;
+  signal?: AbortSignal;
+  work(
+    binding: NativeBinding,
+    bytes: Buffer[],
+    signal: AbortSignal
+  ): Promise<T>;
+};
 
+/** Run one job on the addon, or say why Ghostscript has to do it. */
+async function runNative<T>(
+  job: NativeJob<T>
+): Promise<
+  | { kind: 'done'; value: T }
+  | { kind: 'fallback'; reason: string; sources?: PdfSource[] }
+> {
+  const { engine } = job;
   const binding = loadNativeBinding();
   if (!binding)
     return fail(engine, `no native binary (${nativeBindingName()})`);
@@ -367,44 +503,31 @@ export async function compressNative(run: NativeRun): Promise<NativeOutcome> {
   // The size cap routes big files to Ghostscript in `auto`; forcing
   // `native` means the caller accepts the memory cost.
   const maxBytes =
-    engine === 'auto'
-      ? (options.nativeMaxBytes ?? DEFAULT_NATIVE_MAX_BYTES)
-      : Infinity;
-  const deadline = openDeadline(run.timeout, options.signal);
+    engine === 'auto' ? (job.maxBytes ?? DEFAULT_NATIVE_MAX_BYTES) : Infinity;
+  const deadline = openDeadline(job.timeout, job.signal);
   try {
     deadline.signal.throwIfAborted();
-    const input = await deadline.race(openInput(run.inputs[0]));
-    if (input.size > maxBytes) {
+    const inputs = await deadline.race(Promise.all(job.inputs.map(openInput)));
+    const sources = inputs.map((input) => input.source);
+    const size = inputs.reduce((total, input) => total + input.size, 0);
+    if (size > maxBytes) {
       return {
         kind: 'fallback',
-        reason: `input of ${input.size} bytes over nativeMaxBytes ${maxBytes}`,
-        source: input.bytes,
+        reason: `input of ${size} bytes over nativeMaxBytes ${maxBytes}`,
+        sources,
       };
     }
 
-    const { bytes, data, refused } = await deadline.race(
-      runReserved(
-        binding,
-        input,
-        {
-          dpi: run.imageQuality,
-          quality: PRESET_QUALITY[run.resolution as Resolution],
-        },
-        deadline.signal
+    const outcome = await deadline.race(
+      runReserved(inputs, deadline.signal, (bytes) =>
+        job.work(binding, bytes, deadline.signal)
       )
     );
-    if (!data) {
-      const reason = refused ?? 'no output';
-      if (engine === 'auto') {
-        return { kind: 'fallback', reason, source: bytes };
-      }
-      throw new CompressPdfError(`Native compression failed: ${reason}`);
+    if ('done' in outcome) return { kind: 'done', value: outcome.done };
+    if (engine === 'auto') {
+      return { kind: 'fallback', reason: outcome.refused, sources };
     }
-
-    return {
-      kind: 'done',
-      result: await finishResult(bytes, data, options, run.startTime),
-    };
+    throw new CompressPdfError(`Native compression failed: ${outcome.refused}`);
   } catch (error) {
     if (error instanceof CompressPdfError) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -412,4 +535,60 @@ export async function compressNative(run: NativeRun): Promise<NativeOutcome> {
   } finally {
     deadline.close();
   }
+}
+
+/**
+ * Try the native engine. Throws only in `native` mode or on errors that
+ * Ghostscript would hit too (missing file, abort, timeout, page past the end).
+ */
+export async function compressNative(run: NativeRun): Promise<NativeOutcome> {
+  const { options, engine } = run;
+  const blocker = nativeBlocker(options);
+  if (blocker) return fail(engine, blocker);
+
+  const outcome = await runNative({
+    inputs: run.inputs,
+    engine,
+    maxBytes: options.nativeMaxBytes,
+    timeout: run.timeout,
+    signal: options.signal,
+    async work(binding, bytes, signal) {
+      try {
+        return await compressBytes(binding, bytes, run, signal);
+      } catch (error) {
+        const count = /^COMPRESS_PDF_PAGES: (\d+)/.exec(
+          error instanceof Error ? error.message : ''
+        );
+        if (count && options.pages !== undefined) {
+          assertPagesWithin(options.pages, Number(count[1]));
+        }
+        throw error;
+      }
+    },
+  });
+  if (outcome.kind === 'fallback') return outcome;
+  return {
+    kind: 'done',
+    result: await finishResult(outcome.value, options, run.startTime),
+  };
+}
+
+/** Inspect a PDF with the native engine, with the same fallback rules. */
+export function analyzeNative(
+  file: PdfSource,
+  options: {
+    engine: Exclude<Engine, 'ghostscript'>;
+    pdfPassword?: string;
+    timeout: number;
+    signal?: AbortSignal;
+  }
+): ReturnType<typeof runNative<NativeAnalysis>> {
+  return runNative({
+    inputs: [file],
+    engine: options.engine,
+    timeout: options.timeout,
+    signal: options.signal,
+    work: (binding, [bytes]) =>
+      binding.analyze(bytes, options.pdfPassword || undefined),
+  });
 }

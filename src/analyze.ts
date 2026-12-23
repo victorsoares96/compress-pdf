@@ -3,10 +3,12 @@ import fs from 'fs';
 import os from 'os';
 import childProcess from 'child_process';
 import getBinPath from './get-bin-path';
+import { analyzeNative } from './native';
 import { holdPdf } from './pdf-source';
 import { inspectPdfImages } from './pdf-images';
 import {
   CompressPdfError,
+  VALID_ENGINES,
   type AnalyzeOptions,
   type PdfAnalysis,
   type PdfKind,
@@ -194,17 +196,55 @@ async function runPdfInfo(options: {
 }
 
 /**
- * Inspect a PDF with Ghostscript: pages, images, highest image DPI,
- * fonts, and a kind (`scanned`, `vector`, or `mixed`).
+ * Ask the native engine first when `engine` allows it. `file` is what
+ * Ghostscript should read when there is no result.
+ */
+async function inspectNatively(
+  file: PdfSource,
+  options?: AnalyzeOptions
+): Promise<{ result?: PdfAnalysis; file: PdfSource }> {
+  const engine = options?.engine ?? 'ghostscript';
+  if (!VALID_ENGINES.includes(engine)) {
+    throw new CompressPdfError(
+      `Invalid engine "${String(engine)}". Must be one of: ${VALID_ENGINES.join(', ')}`
+    );
+  }
+  if (engine === 'ghostscript') return { file };
+  const outcome = await analyzeNative(file, {
+    engine,
+    pdfPassword: options?.pdfPassword,
+    timeout: options?.timeout ?? DEFAULT_TIMEOUT,
+    signal: options?.signal,
+  });
+  if (outcome.kind === 'fallback') {
+    return { file: outcome.sources?.[0] ?? file };
+  }
+  const { pages, images, fonts, maxImageDpi } = outcome.value;
+  return {
+    file,
+    result: buildAnalysis({
+      pages,
+      images,
+      fonts,
+      maxImageDpi: maxImageDpi ?? null,
+    }),
+  };
+}
+
+/**
+ * Inspect a PDF: pages, images, highest image DPI, fonts, and a kind
+ * (`scanned`, `vector`, or `mixed`).
  */
 async function analyze(
   file: PdfSource,
   options?: AnalyzeOptions
 ): Promise<PdfAnalysis> {
+  const native = await inspectNatively(file, options);
+  if (native.result) return native.result;
   const timeout = options?.timeout ?? DEFAULT_TIMEOUT;
   const pdfPassword = options?.pdfPassword ?? '';
   const gsModule = options?.gsModule ?? getBinPath(os.platform());
-  const held = await holdPdf(file);
+  const held = await holdPdf(native.file);
 
   try {
     const report = await runPdfInfo({
@@ -238,17 +278,18 @@ async function analyze(
 }
 
 /**
- * How many pages the PDF has. Uses the same Ghostscript report as `analyze`,
- * without counting images.
+ * How many pages the PDF has. Uses the same report as `analyze`.
  */
 export async function pdfPageCount(
   file: PdfSource,
   options?: AnalyzeOptions
 ): Promise<number> {
+  const native = await inspectNatively(file, options);
+  if (native.result) return native.result.pages;
   const timeout = options?.timeout ?? DEFAULT_TIMEOUT;
   const pdfPassword = options?.pdfPassword ?? '';
   const gsModule = options?.gsModule ?? getBinPath(os.platform());
-  const held = await holdPdf(file);
+  const held = await holdPdf(native.file);
 
   try {
     const report = await runPdfInfo({

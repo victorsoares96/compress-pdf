@@ -6,7 +6,9 @@ import path from 'path';
 import compress, { compressStream } from '@/compress';
 import split, { SPLIT_CONCURRENCY_MAX } from '@/split';
 import {
+  VALID_ENGINES,
   VALID_RESOLUTIONS,
+  type Engine,
   type Options,
   type PdfMetadata,
   type PdfaLevel,
@@ -16,7 +18,7 @@ import { isPdfaLevel } from './pdfa';
 import { parsePages } from './pages';
 
 export const helpText = `
-compress-pdf - Compress PDF files using Ghostscript
+compress-pdf - Compress PDF files using Ghostscript or a native engine
 
 Usage:
   npx compress-pdf --file <input> --output <output> [options]
@@ -36,6 +38,8 @@ Options:
   --compatibilityLevel <n>   PDF compatibility level (default: 1.4)
   --pdfa <level>             Write PDF/A in the same pass: 1b, 2b, or 3b
   --imageQuality <n>         Image resolution/quality in DPI, 1-600 (default: 100)
+  --engine <name>            ghostscript | auto | native (default: ghostscript).
+                             auto uses the faster native engine when it can
   --gsModule <path>          Custom Ghostscript binary path
   --pdfPassword <pass>       Password for protected PDFs.
                              Stored in shell history; prefer COMPRESS_PDF_PASSWORD
@@ -109,6 +113,7 @@ const cliOptions = {
   compatibilityLevel: { type: 'string' },
   pdfa: { type: 'string' },
   imageQuality: { type: 'string' },
+  engine: { type: 'string' },
   gsModule: { type: 'string' },
   pdfPassword: { type: 'string' },
   removePasswordAfterCompression: { type: 'boolean', default: false },
@@ -143,6 +148,7 @@ function isPdfFile(directory: string, name: string): boolean {
 function optionError(input: {
   resolution?: string;
   pdfa?: string;
+  engine?: string;
   pagesText?: string;
 }): string | undefined {
   if (input.pagesText !== undefined) {
@@ -156,6 +162,13 @@ function optionError(input: {
 
   if (input.pdfa !== undefined && !isPdfaLevel(input.pdfa)) {
     return `Error: Invalid pdfa "${input.pdfa}". Must be one of: 1b, 2b, 3b`;
+  }
+
+  if (
+    input.engine !== undefined &&
+    !VALID_ENGINES.includes(input.engine as Engine)
+  ) {
+    return `Error: Invalid engine "${input.engine}". Must be one of: ${VALID_ENGINES.join(', ')}`;
   }
 
   if (
@@ -176,6 +189,7 @@ function commandOptions(input: {
   compatibilityLevel?: string;
   pdfa?: string;
   imageQuality?: string;
+  engine?: string;
   gsModule?: string;
   pdfPassword?: string;
   removePasswordAfterCompression: boolean;
@@ -204,6 +218,7 @@ function commandOptions(input: {
     sanitize: input.sanitize,
     setMetadata: input.setMetadata,
     ...(input.pagesText !== undefined ? { pages: input.pagesText } : {}),
+    ...(input.engine !== undefined ? { engine: input.engine as Engine } : {}),
   };
 }
 
@@ -300,6 +315,7 @@ async function startBatch(input: {
   const invalid = optionError({
     resolution: input.resolution,
     pdfa: input.pdfa,
+    engine: input.options.engine,
     pagesText: input.pagesText,
   });
   if (invalid) {
@@ -335,6 +351,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
   const compatibilityLevel = getStringValue(values.compatibilityLevel);
   const pdfa = getStringValue(values.pdfa);
   const imageQuality = getStringValue(values.imageQuality);
+  const engine = getStringValue(values.engine);
   const gsModule = getStringValue(values.gsModule);
   const targetSize = getStringValue(values.targetSize);
   const pagesText = getStringValue(values.pages);
@@ -347,6 +364,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
     compatibilityLevel,
     pdfa,
     imageQuality,
+    engine,
     gsModule,
     pdfPassword,
     removePasswordAfterCompression:
@@ -395,7 +413,7 @@ export async function runCli(userArgs: readonly string[]): Promise<number> {
     return 1;
   }
 
-  const invalid = optionError({ resolution, pdfa, pagesText });
+  const invalid = optionError({ resolution, pdfa, engine, pagesText });
   if (invalid) {
     console.error(invalid);
     return 1;

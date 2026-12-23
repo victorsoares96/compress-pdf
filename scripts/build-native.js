@@ -4,8 +4,7 @@
  * native/compress-pdf-native.<platform>-<arch>[-gnu|-musl].node, the name
  * src/native.ts loads.
  *
- * Local/prototype only: publishing one package per platform is a job for
- * `@napi-rs/cli` in CI.
+ * Releases use .github/workflows/native.yml, which builds every platform.
  */
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');

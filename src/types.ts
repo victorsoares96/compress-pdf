@@ -50,6 +50,8 @@ export type AnalyzeOptions = {
   pdfPassword?: string;
   timeout?: number;
   signal?: AbortSignal;
+  /** Same meaning as in `compress`. Default is `ghostscript`. */
+  engine?: Engine;
 };
 
 /**
@@ -172,16 +174,25 @@ export type Options = {
   /**
    * Which engine compresses the PDF. Default is `ghostscript`.
    *
-   * `auto` uses the native (Rust) engine when the options and the file allow
-   * it and falls back to Ghostscript otherwise: on `pdfa`, `pdfPassword`,
-   * `pages`, `targetSize`, metadata options, `compatibilityLevel`,
-   * `resolution` `auto` / `prepress` / `default`, more than one input, an
-   * input over `nativeMaxBytes`, no native binary for this platform, an
-   * encrypted file, or a file the native engine cannot read.
+   * `auto` uses the native (Rust) engine when it can and falls back to
+   * Ghostscript otherwise: on `pdfa`, a `compatibilityLevel` under 1.4 or
+   * older than the features of the file, `prepress` with a font that is not
+   * in the file, an input over `nativeMaxBytes`, no native binary for this
+   * platform, or a file the native engine cannot read.
    * `native` throws instead of falling back.
    *
-   * The native engine is 10-90x faster on large files; Ghostscript can be
-   * smaller on vector-heavy files. See `bench/README.md`.
+   * What differs with the native engine:
+   * - The PDF version stays as it is, 1.5 at least, unless
+   *   `compatibilityLevel` is set.
+   * - Producer and dates are kept, except with `sanitize`.
+   * - A kept password uses AES-256, or AES-128 with a `compatibilityLevel`
+   *   under 1.7.
+   * - 1-bit images keep twice the resolution of `imageQuality`, so scanned
+   *   text stays readable.
+   * - CMYK, Indexed and JPEG 2000 images are not recompressed.
+   *
+   * It is 10-90x faster on large files; Ghostscript can be smaller on
+   * vector-heavy files. See `bench/README.md`.
    */
   engine?: Engine;
   /**

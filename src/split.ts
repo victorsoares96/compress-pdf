@@ -245,6 +245,7 @@ async function split(
     const count = await pdfPageCount(held.filePath, {
       gsModule: options.gsModule,
       pdfPassword: options.pdfPassword,
+      engine: options.engine,
       timeout: options.timeout,
       signal: options.signal,
     });

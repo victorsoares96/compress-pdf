@@ -37,6 +37,10 @@ jobs:
       - name: Build
         run: yarn build
 
+      # Without it the tests of the real addon are skipped.
+      - name: Build the native engine
+        run: yarn native:build
+
       - name: Unit Testing
         run: yarn test:coverage
 
