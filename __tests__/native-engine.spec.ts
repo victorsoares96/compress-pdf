@@ -196,6 +196,20 @@ describe('engine option', () => {
     expect(Buffer.from(result).toString()).toBe(GS_OUT);
   });
 
+  it('compresses a stream without writing it to a temp file', async () => {
+    const { input } = setup();
+    const binding = fakeBinding();
+    setNativeBindingForTests(binding);
+    const writeFile = vi.spyOn(fs.promises, 'writeFile');
+    try {
+      await compress(Readable.from([input]), { engine: 'native' });
+      expect(writeFile).not.toHaveBeenCalled();
+    } finally {
+      writeFile.mockRestore();
+    }
+    expect(Buffer.from(binding.compress.mock.calls[0][0])).toEqual(input);
+  });
+
   it('native: throws instead of falling back', async () => {
     const { pdf, gs } = setup();
     setNativeBindingForTests(fakeBinding());

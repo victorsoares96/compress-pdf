@@ -68,7 +68,10 @@ export function listSources(
   return [...file];
 }
 
-async function bytesFrom(source: Exclude<PdfSource, string>): Promise<Buffer> {
+/** The bytes of any input that is not a path. A stream is read to its end. */
+export async function bytesFrom(
+  source: Exclude<PdfSource, string>
+): Promise<Buffer> {
   if (Buffer.isBuffer(source)) return source;
   if (source instanceof Uint8Array) {
     if (source.byteLength === 0) {

@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 import { ByteSemaphore } from './byte-semaphore';
-import { holdPdf } from './pdf-source';
+import { bytesFrom } from './pdf-source';
 import {
   CompressPdfError,
   type CompressFileResult,
@@ -197,25 +197,9 @@ async function openInput(source: PdfSource): Promise<NativeInput> {
     return { size, read: () => fs.promises.readFile(source) };
   }
 
-  let bytes: Buffer;
-  if (Buffer.isBuffer(source)) {
-    bytes = source;
-  } else if (source instanceof Uint8Array) {
-    bytes = Buffer.from(source.buffer, source.byteOffset, source.byteLength);
-  } else if (source instanceof ArrayBuffer) {
-    bytes = Buffer.from(source);
-  } else {
-    // Streams can be read once: read them here and hand the bytes to
-    // Ghostscript if the native engine says no.
-    const held = await holdPdf(source);
-    try {
-      bytes = held.bytes ?? (await fs.promises.readFile(held.filePath));
-    } finally {
-      if (held.temp) {
-        await fs.promises.unlink(held.filePath).catch(() => undefined);
-      }
-    }
-  }
+  // Streams can be read once: Ghostscript gets these bytes if the native
+  // engine says no.
+  const bytes = await bytesFrom(source);
   return { size: bytes.length, bytes, read: async () => bytes };
 }
 
