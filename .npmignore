@@ -14,10 +14,8 @@ examples/
 .prettierignore
 .prettierrc
 tsconfig.json
-tsconfig.type-check.json
 tsup.config.ts
 vitest.config.ts
-lint-staged.config.js
 
 # Documentation (keep only essential)
 IMPLEMENTATION.md
@@ -27,9 +25,6 @@ WARP.md
 .git
 .gitignore
 .github
-
-# Husky
-.husky
 
 # Build artifacts
 *.tgz

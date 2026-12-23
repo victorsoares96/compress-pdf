@@ -4,6 +4,8 @@ import compress from '../src/compress';
 import type { Options } from '../src/types';
 import * as testHelper from './test.helper';
 
+// Timeouts: Ghostscript needs 30-60 s per example PDF on a CI runner. 180 s is
+// longer than the library's own 120 s, so a real hang fails with its error.
 describe('compress', () => {
   it('should compress a pdf file', async () => {
     const originalFilePath = path.resolve(
@@ -21,7 +23,7 @@ describe('compress', () => {
     expect(compressedPDF.numpages).toEqual(originalPDF.numpages);
     expect(compressedPDF.numrender).toEqual(originalPDF.numrender);
     expect(compressedPDF.text).toEqual(originalPDF.text);
-  });
+  }, 180000);
 
   it('keeps defaults when optional fields are passed as undefined (e.g. from CLI)', async () => {
     const originalFilePath = path.resolve(
@@ -37,7 +39,7 @@ describe('compress', () => {
       removePasswordAfterCompression: undefined,
     } as Options);
     expect(compressedFile.length).toBeGreaterThan(100);
-  }, 60000);
+  }, 180000);
 
   it('should compress a protected pdf file', async () => {
     const originalFilePath = path.resolve(
@@ -63,5 +65,5 @@ describe('compress', () => {
     expect(compressedPDF.numpages).toEqual(originalPDF.numpages);
     expect(compressedPDF.numrender).toEqual(originalPDF.numrender);
     expect(compressedPDF.text).toEqual(originalPDF.text);
-  }, 60000);
+  }, 180000);
 });
