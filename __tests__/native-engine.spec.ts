@@ -607,8 +607,12 @@ describe.skipIf(!fs.existsSync(realBinary))('real native binary', () => {
     const binding = loadNativeBinding();
     // As many jobs as the pool has threads. If they ran there, the file
     // lookup could only finish after one of them.
+    // A few pages are enough: each job still parses the whole file.
+    const pages = Array.from({ length: 20 }, (_, index) => index + 1);
     const jobs = Array.from({ length: 4 }, () =>
-      binding!.compress([bytes], { dpi: 100, quality: 60 }).then(() => 'job')
+      binding!
+        .compress([bytes], { dpi: 100, quality: 60, pages })
+        .then(() => 'job')
     );
     const lookup = fs.promises.stat(file).then(() => 'lookup');
 

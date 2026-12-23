@@ -196,7 +196,8 @@ describe('compressStream', () => {
     expect(pdf.originalSize).toBe(input.length);
     expect(pdf.compressedSize).toBe(body.length);
     await closed;
-    expect(fs.existsSync(stored)).toBe(false);
+    // The delete starts on `close` and finishes a little later.
+    await vi.waitFor(() => expect(fs.existsSync(stored)).toBe(false));
   });
 
   it('deletes the temp file when the first delete fails and the stream closes', async () => {
@@ -222,11 +223,8 @@ describe('compressStream', () => {
     try {
       pdf.on('error', () => undefined);
       pdf.destroy(new Error('read failed'));
-      await new Promise((resolve) => {
-        setTimeout(resolve, 50);
-      });
+      await vi.waitFor(() => expect(fs.existsSync(stored)).toBe(false));
       expect(failedOnce).toBe(true);
-      expect(fs.existsSync(stored)).toBe(false);
     } finally {
       spy.mockRestore();
     }
