@@ -16,12 +16,14 @@ getrandom = "0.4.4"
 hayro-ccitt = "0.6.0"
 hayro-jbig2 = "0.5.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
 jpeg-encoder = "0.7.1"
 log = "0.4.35"
 lopdf = "0.48.0"
 napi = { version = "3.17.0", default-features = false, features = ["napi4"] }
 napi-derive = "3.8.0"
 rayon = "1.12.0"
+
 
 [build-dependencies]
 napi-build = "2.7.0"

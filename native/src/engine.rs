@@ -14,10 +14,10 @@
 //! 1-bit images have a path of their own, see `bilevel`. Opening, joining and
 //! picking pages, metadata, version and encryption are in `document`.
 //!
-//! Left as they are in the output: CMYK, Indexed, Lab and JPEG 2000 images,
-//! 8-bit images with a /Decode array, and 2, 4 and 16-bit images.
-//! Damaged files and files past the work limits below are refused with an
-//! error, so the caller can use Ghostscript instead.
+//! Left as they are in the output: Lab, DeviceN and JPEG 2000 images, 8-bit
+//! images with an unusual /Decode array, and 2, 4 and 16-bit images.
+//! Damaged files that would lose content and files past the work limits below
+//! are refused with an error.
 
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
@@ -32,6 +32,7 @@ use std::{
 use fast_image_resize as fr;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::{ImageFormat, ImageReader};
+use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use lopdf::{
     xref::{XrefEntry, XrefRecovery},
@@ -62,6 +63,8 @@ const MAX_LIVE_CONTENT_BYTES: u64 = 512 * MIB;
 const MAX_SCANNED_BYTES: u64 = 2048 * MIB;
 /// Charged per scanned stream, so tiny forms are bounded too.
 const MIN_SCAN_CHARGE: u64 = 1024;
+/// Largest palette: 256 entries, with room for padding.
+const MAX_PALETTE_BYTES: usize = 64 * 1024;
 /// Decoded bytes re-deflated per stream and per document.
 const MAX_DEFLATE_STREAM_BYTES: u64 = 512 * MIB;
 const MAX_DEFLATE_TOTAL_BYTES: u64 = 4096 * MIB;
@@ -91,14 +94,14 @@ pub struct Options {
     /// Pages to keep, 1-based, in output order.
     pub pages: Option<Vec<u32>>,
     pub metadata: Metadata,
-    /// Refuse a document with fonts that are not in the file.
-    pub embedded_fonts_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ColorSpace {
+    /// One sample per pixel, of gray or of a single ink.
     Gray,
     Rgb,
+    Cmyk,
 }
 
 impl ColorSpace {
@@ -106,6 +109,7 @@ impl ColorSpace {
         match self {
             ColorSpace::Gray => 1,
             ColorSpace::Rgb => 3,
+            ColorSpace::Cmyk => 4,
         }
     }
 }
@@ -127,13 +131,25 @@ struct Job<'a> {
     semantics: Vec<u8>,
     /// Used as the /SMask of another image: must stay lossless.
     soft_mask: bool,
+    /// For an Indexed image. `color` is then the color of the palette.
+    palette: Option<Palette>,
+}
+
+/// The colors of an Indexed image.
+struct Palette {
+    /// Color space of the entries, for the image once it has no palette.
+    base: Object,
+    /// Entries, one after another.
+    colors: Vec<u8>,
 }
 
 impl Job<'_> {
     /// Rough peak bytes while this image is being processed.
     fn cost(&self) -> u64 {
         let decoded = self.width as u64 * self.height as u64 * self.color.channels();
-        decoded + decoded / 4
+        // An Indexed image is held as indices and as colors.
+        let indices = if self.palette.is_some() { self.width as u64 * self.height as u64 } else { 0 };
+        decoded + decoded / 4 + indices
     }
 }
 
@@ -143,6 +159,8 @@ pub(crate) struct Encoded {
     pub height: u32,
     pub bytes: Vec<u8>,
     pub filter: &'static [u8],
+    /// New color space, when the pixels are no longer in the old one.
+    pub color_space: Option<Object>,
 }
 
 /// Counting semaphore over bytes of decoded pixels held at once.
@@ -717,21 +735,23 @@ fn image_placements(doc: &Document) -> Result<(Placements, HashSet<ObjectId>), E
 
 // ---------------------------------------------------------------- candidates
 
-fn color_space(doc: &Document, dict: &Dictionary) -> Option<ColorSpace> {
-    match deref(doc, dict.get(b"ColorSpace").ok()?) {
+fn color_space_of(doc: &Document, space: &Object) -> Option<ColorSpace> {
+    match deref(doc, space) {
         Object::Name(n) => match n.as_slice() {
             b"DeviceGray" | b"G" => Some(ColorSpace::Gray),
             b"DeviceRGB" | b"RGB" => Some(ColorSpace::Rgb),
+            b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::Cmyk),
             _ => None,
         },
         Object::Array(items) => match deref(doc, items.first()?).as_name().ok()? {
-            b"CalGray" => Some(ColorSpace::Gray),
+            b"CalGray" | b"Separation" => Some(ColorSpace::Gray),
             b"CalRGB" => Some(ColorSpace::Rgb),
             b"ICCBased" => {
                 let profile = deref(doc, items.get(1)?).as_stream().ok()?;
                 match int(doc, &profile.dict, b"N")? {
                     1 => Some(ColorSpace::Gray),
                     3 => Some(ColorSpace::Rgb),
+                    4 => Some(ColorSpace::Cmyk),
                     _ => None,
                 }
             }
@@ -741,13 +761,47 @@ fn color_space(doc: &Document, dict: &Dictionary) -> Option<ColorSpace> {
     }
 }
 
+fn color_space(doc: &Document, dict: &Dictionary) -> Option<ColorSpace> {
+    color_space_of(doc, dict.get(b"ColorSpace").ok()?)
+}
+
+/// The palette of an Indexed image and the color of its entries.
+fn palette(doc: &Document, dict: &Dictionary) -> Option<(ColorSpace, Palette)> {
+    let items = deref(doc, dict.get(b"ColorSpace").ok()?).as_array().ok()?;
+    let [family, base, _highest, lookup] = items.as_slice() else { return None };
+    if !matches!(deref(doc, family).as_name().ok()?, b"Indexed" | b"I") {
+        return None;
+    }
+    let color = color_space_of(doc, base)?;
+    let colors = match deref(doc, lookup) {
+        Object::String(bytes, _) => bytes.clone(),
+        Object::Stream(stream) if stream.dict.has(b"Filter") => {
+            stream.decompressed_content_with_limit(MAX_PALETTE_BYTES).ok()?
+        }
+        Object::Stream(stream) => stream.content.clone(),
+        _ => return None,
+    };
+    Some((color, Palette { base: base.clone(), colors }))
+}
+
+/// Whether /Decode is absent, or maps the samples as they are or inverted. It
+/// stays in the dictionary, so any other linear map would do too, but a
+/// narrow one could make small losses visible.
+fn has_plain_decode(doc: &Document, dict: &Dictionary) -> bool {
+    let Ok(decode) = dict.get(b"Decode") else { return true };
+    let Ok(items) = deref(doc, decode).as_array() else { return false };
+    let values: Vec<f32> = items.iter().filter_map(|o| deref(doc, o).as_float().ok()).collect();
+    let all = |pair: [f32; 2]| values.chunks(2).all(|found| found == pair);
+    values.len() == items.len() && (all([0.0, 1.0]) || all([1.0, 0.0]))
+}
+
 /// Samples per pixel, when that is certain.
 pub(crate) fn color_space_channels(doc: &Document, dict: &Dictionary) -> Option<u64> {
     if let Some(color) = color_space(doc, dict) {
         return Some(color.channels());
     }
     let items = deref(doc, dict.get(b"ColorSpace").ok()?).as_array().ok()?;
-    matches!(deref(doc, items.first()?).as_name().ok()?, b"Indexed" | b"I" | b"Separation").then_some(1)
+    matches!(deref(doc, items.first()?).as_name().ok()?, b"Indexed" | b"I").then_some(1)
 }
 
 pub(crate) fn filters(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
@@ -765,15 +819,19 @@ fn semantics(dict: &Dictionary) -> Vec<u8> {
     exact_dict(dict, &[b"Filter", b"DecodeParms", b"Length", b"Width", b"Height"])
 }
 
-/// /ColorTransform 0 says a JPEG without an Adobe marker is stored as plain
-/// RGB. The decoder cannot be told that and would convert it from YCbCr.
-fn disables_color_transform(doc: &Document, dict: &Dictionary) -> bool {
+/// Whether /ColorTransform asks for something the decoder cannot be told: a
+/// JPEG without an Adobe marker stored as plain RGB (0), or as YCCK (1).
+fn overrides_color_transform(doc: &Document, dict: &Dictionary, color: ColorSpace) -> bool {
     let Ok(parms) = dict.get(b"DecodeParms").map(|o| deref(doc, o)) else { return false };
     let parms = match parms {
         Object::Array(items) => items.first().map(|o| deref(doc, o)),
         other => Some(other),
     };
-    parms.and_then(|o| o.as_dict().ok()).and_then(|d| int(doc, d, b"ColorTransform")) == Some(0)
+    let transform = parms.and_then(|o| o.as_dict().ok()).and_then(|d| int(doc, d, b"ColorTransform"));
+    match color {
+        ColorSpace::Cmyk => transform.is_some_and(|t| t != 0),
+        _ => transform == Some(0),
+    }
 }
 
 fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &mut Stats) -> Vec<Job<'a>> {
@@ -790,7 +848,7 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
         if bilevel::is_bilevel(doc, dict) {
             continue;
         }
-        if dict.has(b"Decode") {
+        if !has_plain_decode(doc, dict) {
             skip("/Decode array");
             continue;
         }
@@ -816,25 +874,32 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
             skip("tiny");
             continue;
         }
-        let Some(color) = color_space(doc, dict) else {
-            skip("color space (CMYK/Indexed/other)");
+        let palette = palette(doc, dict);
+        let Some(color) = palette.as_ref().map(|(color, _)| *color).or_else(|| color_space(doc, dict)) else {
+            skip("color space");
             continue;
         };
+        let palette = palette.map(|(_, palette)| palette);
+        // /Decode maps the indices, not the colors.
+        if palette.is_some() && dict.has(b"Decode") {
+            skip("/Decode array");
+            continue;
+        }
         if pixels.saturating_mul(color.channels()) > MAX_IMAGE_BYTES {
             skip("too large");
             continue;
         }
         let f = filters(doc, dict);
         let source = match f.iter().map(Vec::as_slice).collect::<Vec<_>>().as_slice() {
-            [b"DCTDecode"] => Source::Jpeg,
+            [b"DCTDecode"] if palette.is_none() => Source::Jpeg,
             [] | [b"FlateDecode"] => Source::Raw,
             _ => {
                 skip("filter (JPX/chain)");
                 continue;
             }
         };
-        if matches!(source, Source::Jpeg) && disables_color_transform(doc, dict) {
-            skip("/ColorTransform 0");
+        if matches!(source, Source::Jpeg) && overrides_color_transform(doc, dict, color) {
+            skip("/ColorTransform");
             continue;
         }
         jobs.push(Job {
@@ -846,6 +911,7 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
             stream,
             semantics: semantics(dict),
             soft_mask: soft_masks.contains(&id),
+            palette,
         });
     }
     jobs
@@ -853,10 +919,29 @@ fn collect_jobs<'a>(doc: &'a Document, soft_masks: &HashSet<ObjectId>, stats: &m
 
 // ---------------------------------------------------------------- pixels
 
-/// Decoded pixels, tightly packed in the job's color space.
+/// Pixels of a CMYK JPEG, as a PDF reader sees them before /Decode.
+pub(crate) fn decode_cmyk_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let mut decoder = JpegDecoder::new(bytes);
+    decoder.set_max_decoding_buffer_size(MAX_IMAGE_BYTES as usize);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    if (u32::from(info.width), u32::from(info.height), info.pixel_format) != (width, height, PixelFormat::CMYK32) {
+        return None;
+    }
+    let mut pixels = decoder.decode().ok()?;
+    // The decoder follows Photoshop and returns ink inverted.
+    pixels.iter_mut().for_each(|ink| *ink = 255 - *ink);
+    Some(pixels)
+}
+
+/// Samples as stored, tightly packed: colors, or indices with a palette.
 fn decode(job: &Job) -> Option<Vec<u8>> {
-    let expected = job.width as u64 * job.height as u64 * job.color.channels();
+    let channels = if job.palette.is_some() { 1 } else { job.color.channels() };
+    let expected = job.width as u64 * job.height as u64 * channels;
     let pixels = match job.source {
+        Source::Jpeg if job.color == ColorSpace::Cmyk => {
+            decode_cmyk_jpeg(&job.stream.content, job.width, job.height)?
+        }
         Source::Jpeg => {
             let reader = || ImageReader::with_format(Cursor::new(&job.stream.content), ImageFormat::Jpeg);
             // Check the real size before decoding: the dictionary may lie.
@@ -866,7 +951,7 @@ fn decode(job: &Job) -> Option<Vec<u8>> {
             let img = reader().decode().ok()?;
             match job.color {
                 ColorSpace::Gray => img.into_luma8().into_raw(),
-                ColorSpace::Rgb => img.into_rgb8().into_raw(),
+                _ => img.into_rgb8().into_raw(),
             }
         }
         Source::Raw if job.stream.dict.has(b"Filter") => {
@@ -877,6 +962,17 @@ fn decode(job: &Job) -> Option<Vec<u8>> {
         Source::Raw => job.stream.content.clone(),
     };
     (pixels.len() as u64 == expected).then_some(pixels)
+}
+
+/// The color of every pixel. `None` when an index is past the palette.
+fn look_up(indices: &[u8], palette: &Palette, color: ColorSpace) -> Option<Vec<u8>> {
+    let channels = color.channels() as usize;
+    let mut colors = Vec::with_capacity(indices.len() * channels);
+    for &index in indices {
+        let at = usize::from(index) * channels;
+        colors.extend_from_slice(palette.colors.get(at..at + channels)?);
+    }
+    Some(colors)
 }
 
 fn pixel_key(job: &Job, budget: &Budget) -> Option<u64> {
@@ -927,10 +1023,14 @@ fn resize(pixels: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32, color: ColorSpace) 
     let pixel_type = match color {
         ColorSpace::Gray => fr::PixelType::U8,
         ColorSpace::Rgb => fr::PixelType::U8x3,
+        ColorSpace::Cmyk => fr::PixelType::U8x4,
     };
     let src = fr::images::Image::from_vec_u8(w, h, pixels, pixel_type).ok()?;
     let mut dst = fr::images::Image::new(nw, nh, pixel_type);
-    let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom));
+    // The fourth channel is black ink, not alpha.
+    let options = fr::ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom))
+        .use_alpha(false);
     fr::Resizer::new().resize(&src, &mut dst, &options).ok()?;
     Some(dst.into_vec())
 }
@@ -940,18 +1040,20 @@ fn to_jpeg(pixels: &[u8], w: u32, h: u32, color: ColorSpace, quality: u8) -> Opt
     let mut bytes = Vec::new();
     let mut encoder = Encoder::new(&mut bytes, quality);
     encoder.set_optimized_huffman_tables(true);
-    let color_type = match color {
-        ColorSpace::Gray => ColorType::Luma,
-        ColorSpace::Rgb => {
-            encoder.set_sampling_factor(if quality >= FULL_CHROMA_QUALITY {
-                SamplingFactor::R_4_4_4
-            } else {
-                SamplingFactor::R_4_2_0
-            });
-            ColorType::Rgb
+    encoder.set_sampling_factor(if quality >= FULL_CHROMA_QUALITY {
+        SamplingFactor::R_4_4_4
+    } else {
+        SamplingFactor::R_4_2_0
+    });
+    match color {
+        ColorSpace::Gray => encoder.encode(pixels, w16, h16, ColorType::Luma).ok()?,
+        ColorSpace::Rgb => encoder.encode(pixels, w16, h16, ColorType::Rgb).ok()?,
+        ColorSpace::Cmyk => {
+            // The encoder follows Photoshop and stores ink inverted.
+            let light: Vec<u8> = pixels.iter().map(|ink| 255 - ink).collect();
+            encoder.encode(&light, w16, h16, ColorType::CmykAsYcck).ok()?;
         }
-    };
-    encoder.encode(pixels, w16, h16, color_type).ok()?;
+    }
     Some(bytes)
 }
 
@@ -967,6 +1069,11 @@ fn encode(job: &Job, placed: Option<(f32, f32)>, opts: &Options, budget: &Budget
     let _lease = budget.lease(job.cost());
     let mut pixels = decode(job)?;
     let (mut width, mut height) = (job.width, job.height);
+    let (mut indices, mut color_space) = (None, None);
+    if let Some(palette) = &job.palette {
+        let colors = look_up(&pixels, palette, job.color)?;
+        indices = Some(std::mem::replace(&mut pixels, colors));
+    }
     let lossless =
         job.soft_mask || (matches!(job.source, Source::Raw) && is_flat_art(&pixels, job.width, job.color));
     let smaller = opts.dpi.and_then(|dpi| downsample_size(width, height, placed, dpi, DOWNSAMPLE_THRESHOLD));
@@ -974,12 +1081,27 @@ fn encode(job: &Job, placed: Option<(f32, f32)>, opts: &Options, budget: &Budget
         pixels = resize(pixels, width, height, nw, nh, job.color)?;
         (width, height) = (nw, nh);
     }
+    if lossless && smaller.is_none() {
+        // Nothing blended new colors in, so the palette can stay.
+        if let Some(indices) = indices.take() {
+            pixels = indices;
+        }
+    } else {
+        color_space = job.palette.as_ref().map(|palette| palette.base.clone());
+    }
     let (filter, bytes): (&'static [u8], _) = if lossless {
         (b"FlateDecode", to_flate(&pixels)?)
     } else {
         (b"DCTDecode", to_jpeg(&pixels, width, height, job.color, opts.quality)?)
     };
-    (bytes.len() < job.stream.content.len()).then_some(Encoded { id: job.id, width, height, bytes, filter })
+    (bytes.len() < job.stream.content.len()).then_some(Encoded {
+        id: job.id,
+        width,
+        height,
+        bytes,
+        filter,
+        color_space,
+    })
 }
 
 fn apply(doc: &mut Document, enc: Encoded) {
@@ -988,6 +1110,9 @@ fn apply(doc: &mut Document, enc: Encoded) {
     stream.dict.remove(b"DecodeParms");
     stream.dict.set("Width", Object::Integer(enc.width.into()));
     stream.dict.set("Height", Object::Integer(enc.height.into()));
+    if let Some(color_space) = enc.color_space {
+        stream.dict.set("ColorSpace", color_space);
+    }
     stream.set_content(enc.bytes);
 }
 
@@ -1135,8 +1260,12 @@ impl std::fmt::Display for Error {
 
 /// Refuse a file that lopdf could only read in part. Loading skips objects it
 /// cannot parse, and writing the rest would silently lose content.
+///
+/// lopdf rebuilds an unreadable cross-reference table by looking for objects.
+/// That is fine as long as nothing is missing. Nothing lists the objects then,
+/// so every reference has to lead somewhere and every page has to be there.
 pub(crate) fn check_complete(doc: &Document) -> Result<(), Error> {
-    fn missing(doc: &Document, obj: &Object) -> Option<ObjectId> {
+    fn missing(doc: &Document, obj: &Object, rebuilt: bool) -> Option<ObjectId> {
         match obj {
             Object::Reference(id) => {
                 // A reference to an object the file never had is a legal null.
@@ -1145,26 +1274,33 @@ pub(crate) fn check_complete(doc: &Document) -> Result<(), Error> {
                     Some(XrefEntry::Compressed { .. }) => id.1 == 0,
                     _ => false,
                 };
-                (listed && !doc.objects.contains_key(id)).then_some(*id)
+                ((rebuilt || listed) && !doc.objects.contains_key(id)).then_some(*id)
             }
-            Object::Array(items) => items.iter().find_map(|o| missing(doc, o)),
-            Object::Dictionary(dict) => dict.iter().find_map(|(_, o)| missing(doc, o)),
-            Object::Stream(stream) => stream.dict.iter().find_map(|(_, o)| missing(doc, o)),
+            Object::Array(items) => items.iter().find_map(|o| missing(doc, o, rebuilt)),
+            Object::Dictionary(dict) => dict.iter().find_map(|(_, o)| missing(doc, o, rebuilt)),
+            Object::Stream(stream) => stream.dict.iter().find_map(|(_, o)| missing(doc, o, rebuilt)),
             _ => None,
         }
     }
-    if doc.xref_recovery == Some(XrefRecovery::Reconstructed) {
-        return Err(Error::Pdf("damaged: the cross-reference table is unreadable".into()));
+    let rebuilt = doc.xref_recovery == Some(XrefRecovery::Reconstructed);
+    // The trailer of a rebuilt file may come from an older revision.
+    let roots = doc.trailer.iter().filter(|(key, _)| !rebuilt || key.as_slice() == b"Root").map(|(_, o)| o);
+    let lost = doc.objects.values().chain(roots).find_map(|o| missing(doc, o, rebuilt));
+    if let Some((id, generation)) = lost {
+        return Err(Error::Pdf(format!("damaged: object {id} {generation} is unreadable")));
     }
-    let lost = doc
-        .objects
-        .values()
-        .chain(doc.trailer.iter().map(|(_, o)| o))
-        .find_map(|o| missing(doc, o));
-    match lost {
-        Some((id, generation)) => Err(Error::Pdf(format!("damaged: object {id} {generation} is unreadable"))),
-        None => Ok(()),
+    if rebuilt {
+        let declared = doc
+            .catalog()
+            .ok()
+            .and_then(|catalog| deref(doc, catalog.get(b"Pages").ok()?).as_dict().ok())
+            .and_then(|pages| int(doc, pages, b"Count"));
+        let found = doc.get_pages().len();
+        if found == 0 || declared != i64::try_from(found).ok() {
+            return Err(Error::Pdf("damaged: pages are missing".into()));
+        }
     }
+    Ok(())
 }
 
 /// Names of the fonts that `wanted` picks.
@@ -1179,15 +1315,6 @@ fn fonts(doc: &Document, wanted: impl Fn(&Dictionary) -> bool) -> HashSet<Vec<u8
 
 fn is_descendant_font(doc: &Document, font: &Dictionary) -> bool {
     matches!(name(doc, font, b"Subtype"), Some(b"CIDFontType0" | b"CIDFontType2"))
-}
-
-/// Whether the glyphs of a font come from the reader's machine.
-fn is_missing_font(doc: &Document, font: &Dictionary) -> bool {
-    if matches!(name(doc, font, b"Subtype"), Some(b"Type0" | b"Type3")) {
-        return false;
-    }
-    let descriptor = font.get(b"FontDescriptor").ok().and_then(|o| deref(doc, o).as_dict().ok());
-    !descriptor.is_some_and(|d| [&b"FontFile"[..], b"FontFile2", b"FontFile3"].iter().any(|key| d.has(key)))
 }
 
 pub struct Analysis {
@@ -1236,11 +1363,6 @@ pub fn compress(inputs: &[&[u8]], opts: &Options) -> Result<(Vec<u8>, Stats), Er
     if let Some(pages) = &opts.pages {
         document::select_pages(&mut doc, pages)?;
         doc.prune_objects();
-    }
-    if opts.embedded_fonts_only {
-        if let Some(font) = fonts(&doc, |font| is_missing_font(&doc, font)).into_iter().next() {
-            return Err(Error::Pdf(format!("font {} is not in the file", String::from_utf8_lossy(&font))));
-        }
     }
     let mut stats = Stats { byte_deduped: dedupe_bytes(&mut doc), ..Stats::default() };
     if opts.images {

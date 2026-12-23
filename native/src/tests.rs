@@ -9,7 +9,7 @@ use lopdf::{dictionary, xref::XrefType, Dictionary, Document, Object, ObjectId, 
 use crate::{
     bilevel::{downsample, Bitmap},
     document::Metadata,
-    engine::{analyze, compress, deflate_smaller, Error, Options},
+    engine::{analyze, compress, decode_cmyk_jpeg, deflate_smaller, Error, Options},
     jbig2,
 };
 
@@ -262,21 +262,147 @@ fn a_file_with_an_unreadable_object_is_refused() {
     assert!(matches!(&error, Error::Pdf(m) if m.contains("damaged")), "{error}");
 }
 
+/// Three pages with an image each, in both ways to write an index.
+fn healthy_files() -> Vec<Vec<u8>> {
+    let input = numbered(3, |_, _, _| {});
+    [Some(1.4), Some(1.7)]
+        .map(|version| compress(&[&input], &Options { version, ..options() }).unwrap().0)
+        .into_iter()
+        .collect()
+}
+
+fn find(bytes: &[u8], text: &str) -> usize {
+    bytes.windows(text.len()).rposition(|w| w == text.as_bytes()).unwrap()
+}
+
 #[test]
-fn a_file_with_a_wrong_offset_is_refused() {
+fn a_broken_index_is_rebuilt_when_nothing_is_lost() {
+    for file in healthy_files() {
+        let tail = find(&file, "startxref");
+        let bad_pointer = [&file[..tail], b"startxref\n12\n%%EOF"].concat();
+        let no_tail = file[..tail].to_vec();
+        let shifted = [&file[..16], b"\n\n\n", &file[16..]].concat();
+        for damaged in [bad_pointer, no_tail, shifted] {
+            let (out, _) = compress(&[&damaged], &options()).unwrap();
+            assert_eq!(texts(&load(&out)), texts(&load(&file)));
+        }
+    }
+}
+
+#[test]
+fn a_file_that_lost_objects_is_refused_at_any_length() {
+    for file in healthy_files() {
+        let whole = texts(&load(&file));
+        for cut in (100..find(&file, "startxref")).step_by(37) {
+            // Refused, or else complete.
+            if let Ok((out, _)) = compress(&[&file[..cut]], &options()) {
+                assert_eq!(texts(&load(&out)), whole, "cut at {cut} of {}", file.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_offset_in_the_index_is_repaired() {
     let mut doc = Document::with_version("1.4");
     page_pdf(&mut doc, 8, "0 0 72 72 re f", dictionary! {}, dictionary! {});
     doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
     let mut bytes = save(doc);
-    assert!(compress(&[&bytes], &options()).is_ok());
     // Point the table entry of object 1 (the page content) at object 2.
-    let at = bytes.windows(7).position(|w| w == b"1 0 obj").unwrap();
-    let other = bytes.windows(7).position(|w| w == b"2 0 obj").unwrap();
-    let (from, to) = (format!("{at:010} 00000"), format!("{other:010} 00000"));
-    let entry = bytes.windows(16).position(|w| w == from.as_bytes()).unwrap();
+    let (from, to) = (format!("{:010} 00000", find(&bytes, "1 0 obj")), format!("{:010} 00000", find(&bytes, "2 0 obj")));
+    let entry = find(&bytes, &from);
     bytes[entry..entry + 16].copy_from_slice(to.as_bytes());
-    let error = compress(&[&bytes], &options()).unwrap_err();
-    assert!(matches!(&error, Error::Pdf(m) if m.contains("damaged")), "{error}");
+    let (out, _) = compress(&[&bytes], &options()).unwrap();
+    assert_eq!(texts(&load(&out)), ["0 0 72 72 re f"]);
+}
+
+/// Smooth inks, each with its own direction, so a swap or an inversion shows.
+fn inks(w: u32, h: u32) -> Vec<u8> {
+    (0..h).flat_map(|y| (0..w).flat_map(move |x| [x * 200 / w, y * 200 / h, 40, (x + y) * 90 / (w + h)])).map(|v| v as u8).collect()
+}
+
+fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64
+}
+
+#[test]
+fn cmyk_images_become_smaller_and_keep_their_inks() {
+    let expected = inks(100, 100);
+    let light: Vec<u8> = inks(600, 600).iter().map(|v| 255 - v).collect();
+    let jpeg = |kind| {
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 98).encode(&light, 600, 600, kind).unwrap();
+        out
+    };
+    // Both layouts, at sizes that do and do not fill the last block.
+    for kind in [jpeg_encoder::ColorType::Cmyk, jpeg_encoder::ColorType::CmykAsYcck] {
+        for (size, factor) in [(200, jpeg_encoder::SamplingFactor::R_4_2_0), (201, jpeg_encoder::SamplingFactor::R_4_4_4)] {
+            let light: Vec<u8> = inks(size, size).iter().map(|v| 255 - v).collect();
+            let mut out = Vec::new();
+            let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+            encoder.set_sampling_factor(factor);
+            encoder.encode(&light, size as u16, size as u16, kind).unwrap();
+            let pixels = decode_cmyk_jpeg(&out, size, size).unwrap();
+            assert!(mean_difference(&pixels, &inks(size, size)) < 2.0);
+        }
+    }
+    let dct = || dictionary! { "Filter" => "DCTDecode" };
+    let inverted: Vec<Object> = [1, 0].repeat(4).into_iter().map(Object::from).collect();
+    let mut with_decode = dct();
+    with_decode.set("Decode", inverted.clone());
+    for (pixels, extra) in [
+        (inks(600, 600), dictionary! {}),
+        (jpeg(jpeg_encoder::ColorType::Cmyk), dct()),
+        (jpeg(jpeg_encoder::ColorType::CmykAsYcck), dct()),
+        (jpeg(jpeg_encoder::ColorType::CmykAsYcck), with_decode),
+    ] {
+        let has_decode = extra.has(b"Decode");
+        let mut doc = Document::with_version("1.5");
+        let id = doc.add_object(image(600, 600, "DeviceCMYK", pixels, extra));
+        page_pdf(&mut doc, 8, "72 0 0 72 0 0 cm /A Do", xobjects(&[("A", id)]), dictionary! {});
+        let out = run(doc);
+        let result = images(&out)[0];
+        assert_eq!((width(result), filter(result)), (100, Some(&b"DCTDecode"[..])));
+        assert_eq!(result.dict.get(b"ColorSpace").unwrap().as_name().unwrap(), b"DeviceCMYK");
+        assert_eq!(result.dict.has(b"Decode"), has_decode);
+        let pixels = decode_cmyk_jpeg(&result.content, 100, 100).unwrap();
+        assert!(mean_difference(&pixels, &expected) < 3.0, "{has_decode} {:?} {:?}", &pixels[20000..20008], &expected[20000..20008]);
+    }
+}
+
+fn indexed(pixels: Vec<u8>, colors: Vec<u8>) -> Document {
+    let mut doc = Document::with_version("1.5");
+    let mut stream = image(600, 600, "DeviceGray", pixels, dictionary! {});
+    let lookup = doc.add_object(Stream::new(dictionary! {}, colors));
+    stream.dict.set("ColorSpace", vec!["Indexed".into(), "DeviceRGB".into(), 255.into(), lookup.into()]);
+    let id = doc.add_object(stream);
+    page_pdf(&mut doc, 8, "72 0 0 72 0 0 cm /A Do", xobjects(&[("A", id)]), dictionary! {});
+    doc
+}
+
+#[test]
+fn images_with_a_palette_become_smaller() {
+    let colors: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i / 2]).collect();
+    let out = run(indexed(photo(600, 600, 1), colors.clone()));
+    let result = images(&out)[0];
+    assert_eq!((width(result), filter(result)), (100, Some(&b"DCTDecode"[..])));
+    assert_eq!(result.dict.get(b"ColorSpace").unwrap().as_name().unwrap(), b"DeviceRGB");
+
+    // Drawn sharp: same pixels, same palette.
+    let opts = Options { dpi: None, ..options() };
+    let bars = bars(600, 600, 1);
+    let (out, _) = compress(&[&save(indexed(bars.clone(), colors))], &opts).unwrap();
+    let out = load(&out);
+    let result = images(&out).into_iter().find(|s| s.get_plain_content().unwrap() == bars).unwrap();
+    assert!(result.dict.get(b"ColorSpace").unwrap().as_array().is_ok());
+}
+
+#[test]
+fn an_index_past_its_palette_leaves_the_image_alone() {
+    let pixels = photo(600, 600, 1);
+    let out = run(indexed(pixels.clone(), vec![0; 30]));
+    assert_eq!(images(&out)[0].get_plain_content().unwrap(), pixels);
 }
 
 #[test]
@@ -612,9 +738,6 @@ fn analysis_counts_images_without_masks_and_measures_them() {
     let input = save(doc);
     let found = analyze(&input, None).unwrap();
     assert_eq!((found.pages, found.images, found.fonts, found.max_image_dpi), (1, 1, 1, Some(600.0)));
-
-    let strict = Options { embedded_fonts_only: true, ..options() };
-    assert!(matches!(compress(&[&input], &strict), Err(Error::Pdf(m)) if m.contains("Helvetica")));
 }
 
 fn locked() -> (Vec<u8>, Options) {

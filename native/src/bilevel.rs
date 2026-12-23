@@ -291,6 +291,7 @@ fn encode(doc: &Document, job: &Job, placed: Option<(f32, f32)>, dpi: Option<f32
         height: image.height,
         bytes,
         filter: b"JBIG2Decode",
+        color_space: None,
     })
 }
 

@@ -60,7 +60,7 @@ impl log::Log for DecryptionWatch {
     fn flush(&self) {}
 }
 
-fn load(input: &[u8], password: Option<&str>) -> Result<Document, Error> {
+fn load(input: &[u8], password: Option<&str>, rebuild: bool) -> Result<Document, Error> {
     static WATCH: Once = Once::new();
     WATCH.call_once(|| {
         // Nothing else in this library logs, so the logger is ours to set.
@@ -71,6 +71,7 @@ fn load(input: &[u8], password: Option<&str>) -> Result<Document, Error> {
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_OBJECT_STREAM_BYTES),
         password: password.map(str::to_owned),
+        force_reconstruct: rebuild,
         ..LoadOptions::default()
     };
     DECRYPTION_FAILED.set(false);
@@ -111,9 +112,17 @@ fn with_standard_filter_type(input: &[u8]) -> Vec<u8> {
 
 /// Load a PDF, decrypting it if needed, without its unused objects.
 pub fn open(input: &[u8], password: Option<&str>) -> Result<Document, Error> {
-    let mut doc = load(input, password)?;
+    open_with(input, password, false).or_else(|error| match error {
+        // The table may point at the wrong places while every object is there.
+        Error::Pdf(_) => open_with(input, password, true).map_err(|_| error),
+        _ => Err(error),
+    })
+}
+
+fn open_with(input: &[u8], password: Option<&str>, rebuild: bool) -> Result<Document, Error> {
+    let mut doc = load(input, password, rebuild)?;
     if has_unknown_cipher(&doc) {
-        doc = load(&with_standard_filter_type(input), password)?;
+        doc = load(&with_standard_filter_type(input), password, rebuild)?;
         if has_unknown_cipher(&doc) {
             return Err(Error::Pdf("unknown encryption method".into()));
         }

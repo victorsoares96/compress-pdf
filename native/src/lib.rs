@@ -3,8 +3,8 @@
 //! `compress(inputs, options?)` and `analyze(input, password?)` run on a thread of
 //! their own, so they never take one of libuv's few threads from file, DNS or
 //! zlib work. Errors carry a stable prefix the JS layer relies on:
-//! `COMPRESS_PDF_ENCRYPTED:` or `COMPRESS_PDF_NATIVE:` allow a Ghostscript
-//! fallback, `COMPRESS_PDF_PAGES: <count>` says a page number is too high.
+//! `COMPRESS_PDF_ENCRYPTED:` asks for a password, `COMPRESS_PDF_PAGES: <count>`
+//! says a page number is too high, `COMPRESS_PDF_NATIVE:` is anything else.
 
 #![deny(clippy::all)]
 
@@ -51,8 +51,6 @@ pub struct NativeCompressOptions {
     pub author: Option<String>,
     pub subject: Option<String>,
     pub keywords: Option<String>,
-    /// Refuse a document with fonts that are not in the file.
-    pub embedded_fonts_only: Option<bool>,
 }
 
 #[napi(object)]
@@ -149,7 +147,6 @@ fn engine_options(options: Option<NativeCompressOptions>) -> Result<engine::Opti
             strip: options.strip_metadata.unwrap_or(false),
             sanitize: options.sanitize.unwrap_or(false),
         },
-        embedded_fonts_only: options.embedded_fonts_only.unwrap_or(false),
     })
 }
 
