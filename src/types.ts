@@ -197,6 +197,17 @@ export const VALID_ENGINES = ['ghostscript', 'auto', 'native'] as const;
 export type Engine = (typeof VALID_ENGINES)[number];
 
 /**
+ * Options for an HTTP upload handler.
+ * `bodyLimit` is the maximum request body in bytes.
+ * Fastify uses it as the route limit. Next.js defaults to 20 MiB
+ * when it is omitted. Express still applies the `express.raw` limit
+ * while it reads the body; `bodyLimit` is checked again on that buffer.
+ */
+export type UploadOptions = Options & {
+  bodyLimit?: number;
+};
+
+/**
  * Result of a PDF compression operation.
  */
 export type CompressResult = {
@@ -221,7 +232,17 @@ export type CompressFileResult = CompressResult & {
 };
 
 /**
+ * Options for `split`. `concurrency` is how many pages Ghostscript
+ * compresses at once. Omitted means the CPU count, capped at 4.
+ * An explicit value must be from 1 to 8. `1` runs one page at a time.
+ */
+export type SplitOptions = Options & {
+  concurrency?: number;
+};
+
+/**
  * One compressed file per page. `files` are absolute paths.
+ * `files` follows the requested page order.
  */
 export type SplitResult = {
   files: string[];
