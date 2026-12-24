@@ -248,20 +248,57 @@ import { compressPdf } from 'compress-pdf/next';
 export const POST = compressPdf({ resolution: 'ebook' });
 ```
 
+### Many requests at once
+
+Other routes keep answering while PDFs are compressed. But one PDF already uses several CPU cores, so more PDFs at once wait longer and are not done sooner. The adapters have no limit on how many wait, and each one that waits keeps its body in memory. Set a limit in front of the route, before the body is read:
+
+```ts
+import { availableParallelism } from 'node:os';
+import express, { type RequestHandler } from 'express';
+import { compressPdf } from 'compress-pdf/express';
+
+const app = express();
+const max = availableParallelism() * 2;
+let active = 0;
+
+const limitActive: RequestHandler = (_req, res, next) => {
+  if (active >= max) {
+    res.set('Retry-After', '2').status(503).end();
+    return;
+  }
+  active += 1;
+  res.once('close', () => {
+    active -= 1;
+  });
+  next();
+};
+
+app.post(
+  '/compress',
+  limitActive,
+  express.raw({ type: 'application/pdf', limit: '20mb' }),
+  compressPdf({ resolution: 'ebook' })
+);
+```
+
+- Do not use a short `timeout` as the limit. A PDF that has started is compressed to the end, so the CPU works for clients that already got an error.
+- When the client does not need the PDF at once, put the work in a job queue and compress in separate workers.
+- As an example, with 4 CPUs, this limit, and reports of 20 photos (5.7 MB), an API handled about 8 reports per second with a peak of 234 MB. Measure with your own PDFs.
+
 ## Limits
 
-- The whole PDF is held in memory. A call uses about 1.5 to 3 times the size of its input.
+- The whole PDF is held in memory. A call uses about 1.5 to 3 times the size of its input, plus up to 256 MB for the images that are open at that moment. Large photos need the most.
 - Lab, DeviceN, and JPEG 2000 images, and images with 2, 4, or 16 bits per sample, are kept as they are.
 - Aborting or timing out ends your wait. A file that is already being compressed keeps its thread until it ends.
 - A digital signature is not valid after compression, because the file changes.
 
 ### Environment variables
 
-| Variable                        | Effect                                                                                                                                                       |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `COMPRESS_PDF_PASSWORD`         | PDF password when `--pdfPassword` is omitted from the command. The flag is stored in shell history, so prefer this variable. If both are set, the flag wins. |
-| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by the compressions running at once. The others wait. Default: `1024`.                                                                         |
-| `COMPRESS_PDF_NATIVE_PATH`      | Path to a `.node` file to use instead of the one in the package.                                                                                             |
+| Variable                        | Effect                                                                                                                                                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `COMPRESS_PDF_PASSWORD`         | PDF password when `--pdfPassword` is omitted from the command. The flag is stored in shell history, so prefer this variable. If both are set, the flag wins.                                                       |
+| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by the compressions running at once, counted as 3 times the size of each input. The others wait. It is not a limit for the process: open images and PDFs that wait are not counted. Default: `1024`. |
+| `COMPRESS_PDF_NATIVE_PATH`      | Path to a `.node` file to use instead of the one in the package.                                                                                                                                                   |
 
 ## Moving from Ghostscript
 
