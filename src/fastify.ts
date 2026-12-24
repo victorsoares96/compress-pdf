@@ -1,4 +1,4 @@
-import { Readable } from 'node:stream';
+import type { Readable } from 'node:stream';
 import type { UploadOptions } from './types';
 import {
   compressUpload,
@@ -9,33 +9,19 @@ import {
 
 const PDF_TYPE = 'application/pdf';
 const FASTIFY_DEFAULT_BODY_LIMIT = 1024 * 1024;
+const BODY_HEADERS = ['content-type', 'content-length', 'transfer-encoding'];
 
-type ParserDone = (error: Error | null, body?: Buffer) => void;
-
-type ParserRequest = {
-  routeOptions?: {
-    bodyLimit?: number;
-    handler?: unknown;
-  };
-  headers?: Record<string, string | string[] | undefined>;
-};
-
-type PdfParser = (
-  request: ParserRequest,
-  payload: unknown,
-  done: ParserDone
-) => void;
+type Headers = Record<string, string | string[] | undefined>;
 
 type FastifyApp = {
   initialConfig?: { bodyLimit?: number };
   hasContentTypeParser(contentType: string): boolean;
-  addContentTypeParser(contentType: string, parser: PdfParser): void;
 };
 
 type FastifyRequest = {
   body?: unknown;
   routeOptions?: { bodyLimit?: number };
-  headers?: Record<string, string | string[] | undefined>;
+  headers: Headers;
 };
 
 type FastifyReply = {
@@ -45,130 +31,50 @@ type FastifyReply = {
   raw: CloseSource;
 };
 
-const pdfRoutes = new WeakSet<object>();
+type Upload = { body: Buffer; headers: Headers };
 
-function httpError(message: string, statusCode: number): Error {
-  return Object.assign(new Error(message), { statusCode });
+function tooLarge(): Error {
+  return Object.assign(new Error('the request body is larger than the limit'), {
+    statusCode: 413,
+  });
 }
 
-function alreadyRegistered(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'FST_ERR_CTP_ALREADY_PRESENT'
-  );
+function isPdf(headers: Headers): boolean {
+  const type = String(headers['content-type'] ?? '');
+  return type.split(';')[0].trim().toLowerCase() === PDF_TYPE;
 }
 
-function discard(payload: unknown): void {
-  if (
-    payload &&
-    typeof payload === 'object' &&
-    'destroy' in payload &&
-    typeof (payload as { destroy?: unknown }).destroy === 'function'
-  ) {
-    (payload as { destroy: () => void }).destroy();
-  }
-}
-
-function headerValue(
-  headers: ParserRequest['headers'],
-  name: string
-): string | undefined {
-  const value = headers?.[name];
-  if (Array.isArray(value)) return value[0];
-  return value;
-}
-
-function payloadLimit(
-  app: FastifyApp,
-  request: ParserRequest | undefined
-): number {
-  const routeLimit = request?.routeOptions?.bodyLimit;
+function payloadLimit(app: FastifyApp, request: FastifyRequest): number {
+  const routeLimit = request.routeOptions?.bodyLimit;
   if (positiveLimit(routeLimit)) return routeLimit;
   const configured = app.initialConfig?.bodyLimit;
   if (positiveLimit(configured)) return configured;
   return FASTIFY_DEFAULT_BODY_LIMIT;
 }
 
-function readPayload(payload: unknown, limit: number, done: ParserDone): void {
-  if (Buffer.isBuffer(payload)) {
-    if (payload.length > limit) {
-      done(httpError('the request body is larger than the limit', 413));
-      return;
-    }
-    done(null, payload);
-    return;
-  }
-  if (!(payload instanceof Readable)) {
-    done(new Error('the request body must be a PDF'));
-    return;
-  }
-
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let settled = false;
-  let onData: (chunk: Buffer | string | Uint8Array) => void = () => undefined;
-  let onEnd: () => void = () => undefined;
-  let onError: (error: Error) => void = () => undefined;
-  const finish = (error: Error | null, body?: Buffer): void => {
-    if (settled) return;
-    settled = true;
-    payload.off('data', onData);
-    payload.off('end', onEnd);
-    payload.off('error', onError);
-    done(error, body);
-  };
-  onData = (chunk: Buffer | string | Uint8Array): void => {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buf.length;
-    if (size > limit) {
-      payload.destroy();
-      finish(httpError('the request body is larger than the limit', 413));
-      return;
-    }
-    chunks.push(buf);
-  };
-  onEnd = (): void => {
-    finish(null, Buffer.concat(chunks));
-  };
-  onError = (error: Error): void => {
-    finish(error);
-  };
-  payload.on('error', onError);
-  payload.on('data', onData);
-  payload.on('end', onEnd);
-}
-
-/**
- * Register one `application/pdf` parser for this Fastify context.
- * Routes that did not call `compressPdf` still get 415.
- * The route `bodyLimit` is enforced here because a custom parser
- * does not inherit it from Fastify.
- */
-function ensurePdfParser(app: FastifyApp, handler: object): void {
-  pdfRoutes.add(handler);
-  if (app.hasContentTypeParser(PDF_TYPE)) return;
-  try {
-    app.addContentTypeParser(PDF_TYPE, (request, payload, done) => {
-      const routeHandler = request?.routeOptions?.handler;
-      if (typeof routeHandler === 'function' && !pdfRoutes.has(routeHandler)) {
-        discard(payload);
-        done(httpError('Unsupported Media Type', 415));
+async function readPayload(payload: Readable, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const onData = (chunk: Buffer): void => {
+      size += chunk.length;
+      if (size <= limit) {
+        chunks.push(chunk);
         return;
       }
-      const declared = Number(headerValue(request?.headers, 'content-length'));
-      const limit = payloadLimit(app, request);
-      if (Number.isFinite(declared) && declared > limit) {
-        discard(payload);
-        done(httpError('the request body is larger than the limit', 413));
-        return;
-      }
-      readPayload(payload, limit, done);
-    });
-  } catch (error) {
-    if (!alreadyRegistered(error)) throw error;
-  }
+      // Paused, not destroyed: the 413 needs the connection.
+      payload.off('data', onData);
+      payload.pause();
+      reject(tooLarge());
+    };
+    payload.on('data', onData);
+    payload.once('end', () => resolve(Buffer.concat(chunks)));
+    // Kept until the end: an error without a listener would stop the process.
+    payload.on('error', reject);
+    payload.once('close', () =>
+      reject(new Error('the request was closed too early'))
+    );
+  });
 }
 
 function send(
@@ -188,18 +94,59 @@ function send(
 
 /**
  * Fastify route options for `app.post('/compress', compressPdf())`.
- * Registers an `application/pdf` parser when the app does not have one.
- * Pass `bodyLimit` here or on the route. Otherwise the Fastify instance limit is used.
+ * The route reads an `application/pdf` body itself, unless the app has a
+ * parser for it. Pass `bodyLimit` here or on the route. Otherwise the Fastify
+ * instance limit is used.
  */
 export function compressPdf(options?: UploadOptions) {
-  async function handler(
+  const uploads = new WeakMap<object, Upload>();
+
+  /**
+   * Fastify takes no new parsers once it is running, and a route cannot reach
+   * the app before that. So the body is read here, and Fastify is told that
+   * there is none: it would answer 415 to a type without a parser.
+   */
+  async function preParsing(
     this: FastifyApp,
+    request: FastifyRequest,
+    reply: FastifyReply,
+    payload: Readable
+  ): Promise<void> {
+    if (!isPdf(request.headers) || this.hasContentTypeParser(PDF_TYPE)) return;
+    const limit = payloadLimit(this, request);
+    try {
+      if (Number(request.headers['content-length']) > limit) throw tooLarge();
+      const body = await readPayload(payload, limit);
+      const headers: Headers = {};
+      BODY_HEADERS.forEach((name) => {
+        if (request.headers[name] === undefined) return;
+        headers[name] = request.headers[name];
+        delete request.headers[name];
+      });
+      uploads.set(request, { body, headers });
+    } catch (error) {
+      // The rest of the body is not read, so the connection cannot be reused.
+      reply.header('Connection', 'close');
+      throw error;
+    }
+  }
+
+  /** Give the hooks that follow the request as it came. */
+  async function preValidation(request: FastifyRequest): Promise<void> {
+    const upload = uploads.get(request);
+    if (!upload) return;
+    Object.assign(request.headers, upload.headers);
+    request.body = upload.body;
+  }
+
+  async function handler(
     request: FastifyRequest,
     reply: FastifyReply
   ): Promise<void> {
     const response = trackClose(reply.raw);
     if (response.closed()) return;
-    const result = await compressUpload(request.body, options, response.signal);
+    const body = uploads.get(request)?.body ?? request.body;
+    const result = await compressUpload(body, options, response.signal);
     response.settle();
     if (response.closed()) return;
     send(reply, result.status, result.contentType, result.headers, result.body);
@@ -208,9 +155,8 @@ export function compressPdf(options?: UploadOptions) {
   const bodyLimit = options?.bodyLimit;
   return {
     ...(positiveLimit(bodyLimit) ? { bodyLimit } : {}),
-    async onRequest(this: FastifyApp): Promise<void> {
-      ensurePdfParser(this, handler);
-    },
+    preParsing,
+    preValidation,
     handler,
   };
 }

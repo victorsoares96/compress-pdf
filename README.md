@@ -214,7 +214,7 @@ Express, Fastify, and Next.js each have a handler. Install only the framework th
 - The request body is the PDF (`Content-Type: application/pdf`). The response is the compressed PDF, with `X-Original-Size`, `X-Compressed-Size`, and `X-Compression-Ratio`.
 - `output` is rejected. Cancelling the request stops the wait. An error returns 500 with the message, without a stack or a filesystem path.
 - Express uses the limit on `express.raw`. Fastify uses the route `bodyLimit`, or the limit passed to `Fastify()` when the route omits it. Next.js reads at most `bodyLimit` bytes and returns 413 past that. The Next.js default is 20 MiB.
-- Fastify registers an `application/pdf` parser when the app does not already have one. Another route in that app still receives 415 for `application/pdf`.
+- The Fastify route reads the `application/pdf` body itself, or uses the parser of the app when there is one. Another route in that app still receives 415 for `application/pdf`.
 - The Next.js handler is for the App Router. `output` is rejected before the body is read.
 
 ```ts

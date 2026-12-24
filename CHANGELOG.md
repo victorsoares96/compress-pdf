@@ -15,6 +15,10 @@
 - Joined files keep their bookmarks, links, forms, and attachments.
 - `sanitize` also clears producer, dates, and all XMP metadata.
 
+### 🐛 Bug Fixes
+
+- `compress-pdf/fastify` works on a running server. Every upload got a 400 unless the app had its own `application/pdf` parser.
+
 ## [0.7.0]
 
 ### ✨ New Features
