@@ -2,7 +2,6 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { Readable } from 'stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import compress from '@/compress';
 import { compressPdf as expressCompress } from '../src/express';
@@ -56,31 +55,6 @@ function expressPair() {
   return { req, res };
 }
 
-function fastifyReply() {
-  const raw = new EventEmitter() as EventEmitter & {
-    writableFinished: boolean;
-    destroyed: boolean;
-  };
-  raw.writableFinished = false;
-  raw.destroyed = false;
-  const reply = {
-    statusCode: 0,
-    headers: {} as Record<string, string>,
-    body: undefined as Buffer | string | undefined,
-    raw,
-    code(status: number) {
-      this.statusCode = status;
-    },
-    header(name: string, value: string | number) {
-      this.headers[name.toLowerCase()] = String(value);
-    },
-    send(body: Buffer | string) {
-      this.body = body;
-    },
-  };
-  return reply;
-}
-
 describe('http adapters', () => {
   beforeEach(() => {
     compressMock.mockReset();
@@ -130,7 +104,7 @@ describe('http adapters', () => {
     expect(Buffer.compare(res.body as Buffer, Buffer.from('%PDF-out'))).toBe(0);
   });
 
-  it('rejects an empty Express body and output before Ghostscript', async () => {
+  it('rejects an empty Express body and output before compressing', async () => {
     const empty = expressPair();
     empty.req.body = Buffer.alloc(0);
     const emptyCode = await expressCompress()(empty.req, empty.res);
@@ -155,13 +129,13 @@ describe('http adapters', () => {
     expect(compressMock).not.toHaveBeenCalled();
   });
 
-  it('hides a non-error Ghostscript failure', async () => {
+  it('hides a failure that is not an Error', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     compressMock.mockRejectedValue('nope');
     await expressCompress()(req, res);
     expect(res.statusCode).toBe(500);
-    expect(res.body).toBe('Ghostscript failed to compress the PDF.');
+    expect(res.body).toBe('Failed to process the PDF.');
   });
 
   it('rejects an Express body larger than bodyLimit', async () => {
@@ -173,25 +147,25 @@ describe('http adapters', () => {
     expect(compressMock).not.toHaveBeenCalled();
   });
 
-  it('returns the Ghostscript message without a stack or a path', async () => {
+  it('returns the message without a stack or a path', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     const error = new CompressPdfError(
-      'Ghostscript was not found at "C:\\Program Files\\gs\\gswin64c.exe". Set COMPRESS_PDF_BIN_PATH to the Ghostscript binary, or install Ghostscript manually.'
+      'Could not load "C:\\Program Files\\app\\addon.node": broken'
     );
-    error.stack = 'ghostscript vanished\n    at secret-stack';
+    error.stack = 'addon vanished\n    at secret-stack';
     compressMock.mockRejectedValue(error);
 
     await expressCompress()(req, res);
 
     expect(res.statusCode).toBe(500);
-    expect(String(res.body)).toContain('COMPRESS_PDF_BIN_PATH');
-    expect(String(res.body)).not.toContain('gswin64c');
+    expect(String(res.body)).toContain('Could not load');
+    expect(String(res.body)).not.toContain('addon.node');
     expect(String(res.body)).not.toContain('secret-stack');
     expect(String(res.body)).not.toContain('C:\\');
   });
 
-  it('aborts Ghostscript when the Express response closes', async () => {
+  it('aborts the work when the Express response closes', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     compressMock.mockImplementation(async (_file, options) => {
@@ -206,7 +180,7 @@ describe('http adapters', () => {
     expect(res.body).toBeUndefined();
   });
 
-  it('aborts Ghostscript when a real HTTP client disconnects', async () => {
+  it('aborts the work when a real HTTP client disconnects', async () => {
     let releaseStarted: () => void = () => {};
     const started = new Promise<void>((resolve) => {
       releaseStarted = resolve;
@@ -321,12 +295,12 @@ describe('http adapters', () => {
     compressMock.mockImplementation(async (_file, options) => {
       user.abort();
       expect(options?.signal?.aborted).toBe(true);
-      throw new CompressPdfError('Ghostscript compression was aborted.');
+      throw new CompressPdfError('Compression was aborted.');
     });
 
     await expressCompress({ signal: user.signal })(req, res);
     expect(res.statusCode).toBe(500);
-    expect(res.body).toBe('Ghostscript compression was aborted.');
+    expect(res.body).toBe('Compression was aborted.');
   });
 
   it('ignores a response close after the PDF is sent', async () => {
@@ -342,7 +316,7 @@ describe('http adapters', () => {
     expect(Buffer.compare(res.body as Buffer, Buffer.from('%PDF-out'))).toBe(0);
   });
 
-  it('skips Ghostscript when the Express response is already closed', async () => {
+  it('skips the work when the Express response is already closed', async () => {
     const { req, res } = expressPair();
     req.body = Buffer.from('%PDF-in');
     res.destroyed = true;
@@ -351,222 +325,9 @@ describe('http adapters', () => {
     expect(res.body).toBeUndefined();
   });
 
-  it('registers a Fastify PDF parser once and compresses the body', async () => {
-    const added: string[] = [];
-    const app = {
-      initialConfig: { bodyLimit: 1024 * 1024 },
-      hasContentTypeParser(type: string) {
-        return added.includes(type);
-      },
-      addContentTypeParser(
-        type: string,
-        parser: (
-          request: {
-            routeOptions?: { bodyLimit?: number; handler?: unknown };
-          },
-          payload: unknown,
-          done: (error: Error | null, body?: Buffer) => void
-        ) => void
-      ) {
-        added.push(type);
-        parser({}, Buffer.from('pdf'), (error, body) => {
-          expect(error).toBeNull();
-          expect(body).toEqual(Buffer.from('pdf'));
-        });
-      },
-    };
-    const route = fastifyCompress({ resolution: 'screen' });
-    expect(route).not.toHaveProperty('bodyLimit');
-    await route.onRequest.call(app);
-    await route.onRequest.call(app);
-    expect(added).toEqual(['application/pdf']);
-
-    const reply = fastifyReply();
-    compressMock.mockResolvedValue(pdfResult(Buffer.from('%PDF-out')) as never);
-    await route.handler.call(app, { body: Buffer.from('%PDF-in') }, reply);
-
-    expect(compressMock).toHaveBeenCalledWith(
-      Buffer.from('%PDF-in'),
-      expect.objectContaining({ resolution: 'screen' })
-    );
-    expect(reply.statusCode).toBe(200);
-    expect(reply.headers['content-type']).toBe('application/pdf');
-    expect(reply.headers['x-original-size']).toBe('2048');
-    expect(Buffer.compare(reply.body as Buffer, Buffer.from('%PDF-out'))).toBe(
-      0
-    );
-  });
-
   it('sets the Fastify route bodyLimit from options', () => {
     const route = fastifyCompress({ bodyLimit: 4096 });
     expect(route.bodyLimit).toBe(4096);
-  });
-
-  it('enforces the Fastify route body limit while reading', async () => {
-    let parse: (
-      request: {
-        routeOptions?: { bodyLimit?: number; handler?: unknown };
-        headers?: Record<string, string>;
-      },
-      payload: unknown,
-      done: (error: Error | null, body?: Buffer) => void
-    ) => void = () => {};
-    const app = {
-      hasContentTypeParser() {
-        return false;
-      },
-      addContentTypeParser(_type: string, parser: typeof parse) {
-        parse = parser;
-      },
-    };
-    const route = fastifyCompress();
-    await route.onRequest.call(app);
-
-    const small = await new Promise<{
-      error: Error | null;
-      body?: Buffer;
-    }>((resolve) => {
-      parse(
-        { routeOptions: { bodyLimit: 4, handler: route.handler } },
-        Readable.from([Buffer.from('abcd')]),
-        (error, body) => resolve({ error, body })
-      );
-    });
-    expect(small.error).toBeNull();
-    expect(small.body).toEqual(Buffer.from('abcd'));
-
-    const large = await new Promise<Error | null>((resolve) => {
-      parse(
-        { routeOptions: { bodyLimit: 4, handler: route.handler } },
-        Readable.from([Buffer.from('abcdef')]),
-        (error) => resolve(error)
-      );
-    });
-    expect(large).toMatchObject({ statusCode: 413 });
-
-    const foreign = await new Promise<Error | null>((resolve) => {
-      parse(
-        { routeOptions: { bodyLimit: 100, handler() {} } },
-        Readable.from([Buffer.from('pdf')]),
-        (error) => resolve(error)
-      );
-    });
-    expect(foreign).toMatchObject({ statusCode: 415 });
-
-    const declared = await new Promise<Error | null>((resolve) => {
-      parse(
-        {
-          routeOptions: { bodyLimit: 4, handler: route.handler },
-          headers: { 'content-length': '10' },
-        },
-        Readable.from([Buffer.from('hi')]),
-        (error) => resolve(error)
-      );
-    });
-    expect(declared).toMatchObject({ statusCode: 413 });
-
-    const buffer = await new Promise<Error | null>((resolve) => {
-      parse(
-        { routeOptions: { bodyLimit: 4, handler: route.handler } },
-        Buffer.from('abcdef'),
-        (error) => resolve(error)
-      );
-    });
-    expect(buffer).toMatchObject({ statusCode: 413 });
-
-    const broken = await new Promise<Error | null>((resolve) => {
-      parse(
-        { routeOptions: { handler: route.handler, bodyLimit: 100 } },
-        { pipe: true },
-        (error) => resolve(error)
-      );
-    });
-    expect(broken?.message).toBe('the request body must be a PDF');
-
-    const failed = await new Promise<Error | null>((resolve) => {
-      const stream = new Readable({
-        read() {
-          this.destroy(new Error('socket reset'));
-        },
-      });
-      parse(
-        { routeOptions: { handler: route.handler, bodyLimit: 100 } },
-        stream,
-        (error) => resolve(error)
-      );
-    });
-    expect(failed?.message).toBe('socket reset');
-
-    const fallback = await new Promise<{
-      error: Error | null;
-      body?: Buffer;
-    }>((resolve) => {
-      parse({}, Buffer.from('pdf'), (error, body) => resolve({ error, body }));
-    });
-    expect(fallback.error).toBeNull();
-    expect(fallback.body).toEqual(Buffer.from('pdf'));
-  });
-
-  it('aborts Ghostscript when the Fastify response closes', async () => {
-    const app = {
-      hasContentTypeParser() {
-        return true;
-      },
-      addContentTypeParser() {
-        throw new Error('parser should stay untouched');
-      },
-    };
-    const route = fastifyCompress();
-    await route.onRequest.call(app);
-    const reply = fastifyReply();
-    compressMock.mockImplementation(async (_file, options) => {
-      reply.raw.emit('close');
-      expect(options?.signal?.aborted).toBe(true);
-      return pdfResult(Buffer.from('%PDF-out')) as never;
-    });
-
-    await route.handler.call(app, { body: Buffer.from('%PDF-in') }, reply);
-    expect(reply.statusCode).toBe(0);
-    expect(reply.body).toBeUndefined();
-  });
-
-  it('leaves an existing Fastify PDF parser in place', async () => {
-    const route = fastifyCompress();
-    const app = {
-      hasContentTypeParser() {
-        return true;
-      },
-      addContentTypeParser() {
-        throw new Error('already registered');
-      },
-    };
-    await expect(route.onRequest.call(app)).resolves.toBeUndefined();
-  });
-
-  it('ignores only a parallel Fastify parser registration', async () => {
-    const route = fastifyCompress();
-    const parallel = {
-      hasContentTypeParser() {
-        return false;
-      },
-      addContentTypeParser() {
-        const error = new Error('already registered');
-        Object.assign(error, { code: 'FST_ERR_CTP_ALREADY_PRESENT' });
-        throw error;
-      },
-    };
-    await expect(route.onRequest.call(parallel)).resolves.toBeUndefined();
-
-    const broken = fastifyCompress();
-    const app = {
-      hasContentTypeParser() {
-        return false;
-      },
-      addContentTypeParser() {
-        throw new Error('parser rejected');
-      },
-    };
-    await expect(broken.onRequest.call(app)).rejects.toThrow('parser rejected');
   });
 
   it('compresses a Next.js request body', async () => {
@@ -595,7 +356,7 @@ describe('http adapters', () => {
     );
   });
 
-  it('aborts Ghostscript when the Next.js request is aborted', async () => {
+  it('aborts the work when the Next.js request is aborted', async () => {
     const controller = new AbortController();
     compressMock.mockImplementation(async (_file, options) => {
       controller.abort();

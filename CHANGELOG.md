@@ -1,6 +1,25 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0]
+
+### 💥 Breaking Changes
+
+- Ghostscript is gone. PDFs are compressed by an engine written in Rust that comes with the package, for Linux, macOS, and Windows. Nothing is downloaded during install. Stay on `compress-pdf@0.7.0` if you need Ghostscript.
+- Removed: `pdfa`, `gsModule`, `getBinPath`, `--pdfa`, `--gsModule`, `COMPRESS_PDF_BIN_PATH`, and `COMPRESS_PDF_SKIP_DOWNLOAD`.
+- `compatibilityLevel` is from `1.4` to `2.0`. When omitted, the version of the input is kept, at least `1.5`. It was `1.4`.
+
+### ✨ New Features
+
+- Compression is about 10 times faster on large files.
+- Black and white scans, CMYK images, and images with a palette are recompressed. A damaged PDF is repaired when all of it is there, and rejected when a part is missing.
+- Joined files keep their bookmarks, links, forms, and attachments.
+- `sanitize` also clears producer, dates, and all XMP metadata.
+
+### 🐛 Bug Fixes
+
+- `compress-pdf/fastify` works on a running server. Every upload got a 400 unless the app had its own `application/pdf` parser.
+
+## [0.7.0]
 
 ### ✨ New Features
 

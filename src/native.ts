@@ -1,0 +1,504 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { createRequire } from 'module';
+import { ByteSemaphore } from './byte-semaphore';
+import { assertPagesWithin, expandPages, farthestPageIn } from './pages';
+import { bytesFrom } from './pdf-source';
+import {
+  CompressPdfError,
+  type CompressFileResult,
+  type CompressResult,
+  type Options,
+  type PdfSource,
+  type Resolution,
+  type ResolutionSetting,
+} from './types';
+
+type NativeSettings = {
+  dpi?: number;
+  quality?: number;
+  memoryBudgetMb?: number;
+  lossless?: boolean;
+  keepResolution?: boolean;
+  password?: string;
+  keepPassword?: boolean;
+  compatibilityLevel?: number;
+  pages?: number[];
+  stripMetadata?: boolean;
+  sanitize?: boolean;
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+};
+
+export type NativeAnalysis = {
+  pages: number;
+  images: number;
+  fonts: number;
+  maxImageDpi?: number | null;
+};
+
+/** Shape of the napi-rs addon built from `native/`. */
+export type NativeBinding = {
+  compress(
+    inputs: Buffer[],
+    options?: NativeSettings
+  ): Promise<{
+    data: Buffer;
+    stats: {
+      byteDeduped: number;
+      pixelDeduped: number;
+      imagesTotal: number;
+      recompressed: number;
+    };
+  }>;
+  analyze(input: Buffer, password?: string): Promise<NativeAnalysis>;
+};
+
+/**
+ * JPEG quality per preset. `ebook` = 60 was measured against Ghostscript's
+ * /ebook in `bench/`; the others keep the same spacing.
+ */
+const PRESET_QUALITY: Record<Resolution, number> = {
+  screen: 50,
+  ebook: 60,
+  printer: 80,
+  prepress: 90,
+  default: 90,
+};
+
+/** No real PDF has more pages; a longer list is not worth building. */
+const MAX_PAGES = 1_000_000;
+
+/** Steps down from the caller's settings when looking for `targetSize`. */
+const TARGET_SIZE_STEPS = [
+  { dpi: 100, quality: 50 },
+  { dpi: 72, quality: 50 },
+  { dpi: 72, quality: 40 },
+  { dpi: 50, quality: 40 },
+  { dpi: 50, quality: 30 },
+];
+
+/**
+ * Peak memory of the native engine is about 1.5-3x the input (the whole
+ * document is held in memory). Reserve 3x per call.
+ */
+const MEMORY_PER_INPUT_BYTE = 3;
+
+const DEFAULT_NATIVE_MEMORY_MB = 1024;
+
+let cachedLibcSuffix: string | undefined;
+
+/** Cached: a diagnostic report is slow and blocks the event loop. */
+function libcSuffix(): string {
+  if (os.platform() !== 'linux') return '';
+  if (cachedLibcSuffix === undefined) {
+    const report = process.report?.getReport() as {
+      header?: { glibcVersionRuntime?: string };
+    };
+    cachedLibcSuffix = report?.header?.glibcVersionRuntime ? '-gnu' : '-musl';
+  }
+  return cachedLibcSuffix;
+}
+
+/** File name of the addon for this platform, as `native:build` writes it. */
+export function nativeBindingName(): string {
+  return `compress-pdf-native.${process.platform}-${process.arch}${libcSuffix()}.node`;
+}
+
+let cachedBinding: NativeBinding | undefined;
+
+/**
+ * The addon for this platform.
+ * `COMPRESS_PDF_NATIVE_PATH` points at a specific `.node` file.
+ */
+export function loadNativeBinding(): NativeBinding {
+  if (cachedBinding) return cachedBinding;
+  const file =
+    process.env.COMPRESS_PDF_NATIVE_PATH ??
+    path.resolve(__dirname, '..', 'native', nativeBindingName());
+  if (!fs.existsSync(file)) {
+    throw new CompressPdfError(
+      `compress-pdf has no binary for this platform (${path.basename(file)} was not found). Build it with "npm run native:build" from the repository and set COMPRESS_PDF_NATIVE_PATH.`
+    );
+  }
+  try {
+    cachedBinding = createRequire(__filename)(file) as NativeBinding;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CompressPdfError(`Could not load ${file}: ${message}`, error);
+  }
+  return cachedBinding;
+}
+
+/** For tests: replace or forget the loaded addon. */
+export function setNativeBindingForTests(
+  binding: NativeBinding | undefined
+): void {
+  cachedBinding = binding;
+}
+
+let semaphore: ByteSemaphore | undefined;
+
+/**
+ * Process-wide cap on memory reserved by native compressions running at
+ * once. `COMPRESS_PDF_NATIVE_MEMORY_MB` sets it; default 1024.
+ */
+export function nativeSemaphore(): ByteSemaphore {
+  if (!semaphore) {
+    const fromEnv = Number(process.env.COMPRESS_PDF_NATIVE_MEMORY_MB);
+    const mb =
+      Number.isFinite(fromEnv) && fromEnv > 0
+        ? fromEnv
+        : DEFAULT_NATIVE_MEMORY_MB;
+    semaphore = new ByteSemaphore(mb * 1024 * 1024);
+  }
+  return semaphore;
+}
+
+/** For tests: drop the shared semaphore so the next call rebuilds it. */
+export function resetNativeSemaphoreForTests(): void {
+  semaphore = undefined;
+}
+
+type NativeRun = {
+  inputs: readonly PdfSource[];
+  options: Options;
+  resolution: ResolutionSetting;
+  imageQuality: number;
+  /** Milliseconds for reading, waiting and compressing. 0 means no limit. */
+  timeout: number;
+  startTime: number;
+  /** Preset for `resolution: 'auto'`, once the PDF is known. */
+  presetFor(found: NativeAnalysis): Resolution;
+};
+
+type NativeInput = {
+  size: number;
+  /** Load the bytes. A path is read only here, after memory is reserved. */
+  read(): Promise<Buffer>;
+};
+
+async function openInput(source: PdfSource): Promise<NativeInput> {
+  if (typeof source === 'string') {
+    if (!fs.existsSync(source)) {
+      throw new CompressPdfError(`File not found: ${source}`);
+    }
+    const { size } = await fs.promises.stat(source);
+    return { size, read: () => fs.promises.readFile(source) };
+  }
+
+  const bytes = await bytesFrom(source);
+  return { size: bytes.length, read: async () => bytes };
+}
+
+type Deadline = {
+  /** Aborts on the caller's signal or on the timeout. */
+  signal: AbortSignal;
+  /** Settle like `task`, or reject as soon as the deadline aborts. */
+  race<T>(task: Promise<T>): Promise<T>;
+  close(): void;
+};
+
+/**
+ * One time limit and one abort signal for the whole native run. The signal's
+ * reason is always a CompressPdfError.
+ */
+function openDeadline(timeout: number, user?: AbortSignal): Deadline {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const onUserAbort = (): void => {
+    controller.abort(new CompressPdfError('Compression was aborted.'));
+  };
+  if (user?.aborted) onUserAbort();
+  else user?.addEventListener('abort', onUserAbort, { once: true });
+  const timer =
+    timeout > 0
+      ? setTimeout(() => {
+          controller.abort(
+            new CompressPdfError(`Compression timed out after ${timeout} ms.`)
+          );
+        }, timeout)
+      : undefined;
+
+  return {
+    signal,
+    race<T>(task: Promise<T>): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        // Always attached, so a late failure is never an unhandled rejection.
+        task.then(resolve, reject).finally(() => {
+          signal.removeEventListener('abort', onAbort);
+        });
+      });
+    },
+    close(): void {
+      if (timer) clearTimeout(timer);
+      user?.removeEventListener('abort', onUserAbort);
+    },
+  };
+}
+
+/**
+ * Memory to reserve for an input. The floor keeps many tiny files from
+ * running more native jobs at once than the machine has cores.
+ */
+function reservation(size: number, capacity: number): number {
+  return Math.max(
+    size * MEMORY_PER_INPUT_BYTE,
+    capacity / os.availableParallelism()
+  );
+}
+
+/** Say what an error of the addon means. */
+function explain(error: unknown): CompressPdfError {
+  if (error instanceof CompressPdfError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.startsWith('COMPRESS_PDF_ENCRYPTED')) {
+    return new CompressPdfError(
+      'The PDF is protected, and pdfPassword is missing or wrong.',
+      error
+    );
+  }
+  return new CompressPdfError(
+    `Failed to process the PDF: ${message.replace(/^COMPRESS_PDF_NATIVE: /, '')}`,
+    error
+  );
+}
+
+/**
+ * Reserve memory, load the inputs and work on them. The reservation is held
+ * until the work really ends: a running native job cannot be interrupted.
+ */
+async function runReserved<T>(
+  inputs: readonly NativeInput[],
+  signal: AbortSignal,
+  work: (bytes: Buffer[]) => Promise<T>
+): Promise<T> {
+  const pool = nativeSemaphore();
+  const size = inputs.reduce((total, input) => total + input.size, 0);
+  const release = await pool.acquire(reservation(size, pool.capacity), signal);
+  try {
+    const bytes = await Promise.all(inputs.map((input) => input.read()));
+    signal.throwIfAborted();
+    if (bytes.some((file) => file.length === 0)) {
+      throw new CompressPdfError('the PDF is empty');
+    }
+    return await work(bytes);
+  } finally {
+    release();
+  }
+}
+
+/** Page numbers for the addon. The engine checks them against the PDF. */
+function pageNumbers(list: string): number[] {
+  // A page far past any PDF is enough to get the page count back.
+  const farthest = farthestPageIn(list);
+  return farthest > MAX_PAGES ? [MAX_PAGES] : expandPages(list);
+}
+
+/** Everything but resolution and quality. */
+function documentSettings(options: Options): NativeSettings {
+  const { pdfPassword, setMetadata } = options;
+  return {
+    ...(pdfPassword && {
+      password: pdfPassword,
+      keepPassword: options.removePasswordAfterCompression !== true,
+    }),
+    ...(options.compatibilityLevel !== undefined && {
+      compatibilityLevel: options.compatibilityLevel,
+    }),
+    ...(options.pages !== undefined && { pages: pageNumbers(options.pages) }),
+    ...(options.stripMetadata && { stripMetadata: true }),
+    ...(options.sanitize && { sanitize: true }),
+    ...(setMetadata && {
+      title: setMetadata.title,
+      author: setMetadata.author,
+      subject: setMetadata.subject,
+      keywords: setMetadata.keywords,
+    }),
+  };
+}
+
+/** Image settings to try, in order. One entry unless `targetSize` is set. */
+function imageAttempts(
+  preset: Resolution,
+  dpi: number,
+  targetSize: number | undefined
+): NativeSettings[] {
+  const quality = PRESET_QUALITY[preset];
+  const first: NativeSettings = { dpi, quality };
+  if (preset === 'default') first.keepResolution = true;
+  if (targetSize === undefined) return [first];
+  const smaller = TARGET_SIZE_STEPS.filter(
+    (step) =>
+      step.quality <= quality &&
+      (preset === 'default' || step.dpi <= dpi) &&
+      (step.dpi !== dpi || step.quality !== quality)
+  );
+  return [
+    first,
+    ...smaller.map((step) => ({ ...first, ...step, keepResolution: false })),
+  ];
+}
+
+type Compressed = {
+  data: Buffer;
+  /** Bytes of all inputs together. */
+  originalSize: number;
+  /** The first input: the only one, when it can be returned instead. */
+  original: Buffer;
+};
+
+async function compressBytes(
+  binding: NativeBinding,
+  bytes: Buffer[],
+  run: NativeRun,
+  signal: AbortSignal
+): Promise<Compressed> {
+  const { options } = run;
+  let preset = run.resolution;
+  if (preset === 'auto') {
+    preset = run.presetFor(
+      await binding.analyze(bytes[0], options.pdfPassword || undefined)
+    );
+  }
+  const shared = documentSettings(options);
+  const attempts = imageAttempts(preset, run.imageQuality, options.targetSize);
+  let smallest: Buffer | undefined;
+  // One after another: the first result that fits ends the search.
+  /* eslint-disable no-await-in-loop */
+  for (let index = 0; index < attempts.length; index += 1) {
+    signal.throwIfAborted();
+    let data: Buffer;
+    try {
+      ({ data } = await binding.compress(bytes, {
+        ...shared,
+        ...attempts[index],
+      }));
+    } catch (error) {
+      if (!smallest) throw error;
+      break;
+    }
+    if (!smallest || data.length < smallest.length) smallest = data;
+    if (smallest.length <= (options.targetSize ?? Infinity)) break;
+  }
+  /* eslint-enable no-await-in-loop */
+  return {
+    data: smallest as Buffer,
+    original: bytes[0],
+    originalSize: bytes.reduce((total, file) => total + file.length, 0),
+  };
+}
+
+function finishResult(
+  { original, originalSize, data: compressed }: Compressed,
+  options: Options,
+  startTime: number
+):
+  | Promise<(Buffer & CompressResult) | CompressFileResult>
+  | (Buffer & CompressResult) {
+  const useOriginal =
+    options.returnOriginalIfLarger === true &&
+    compressed.length >= original.length;
+  const chosen = useOriginal ? original : compressed;
+  const compressedSize = chosen.length;
+  const meta = {
+    originalSize,
+    compressedSize,
+    compressionRatio: originalSize > 0 ? compressedSize / originalSize : 0,
+    duration: Date.now() - startTime,
+  };
+
+  if (typeof options.output === 'string' && options.output.length > 0) {
+    const output = path.resolve(options.output);
+    return fs.promises
+      .writeFile(output, chosen)
+      .then(() => ({ ...meta, output }));
+  }
+
+  // Copy when returning the caller's own buffer, so attaching metadata
+  // never mutates their object.
+  const result = useOriginal ? Buffer.from(chosen) : chosen;
+  Object.defineProperties(result, {
+    originalSize: { value: meta.originalSize, enumerable: false },
+    compressedSize: { value: meta.compressedSize, enumerable: false },
+    compressionRatio: { value: meta.compressionRatio, enumerable: false },
+    duration: { value: meta.duration, enumerable: false },
+  });
+  return result as Buffer & CompressResult;
+}
+
+type NativeJob<T> = {
+  inputs: readonly PdfSource[];
+  timeout: number;
+  signal?: AbortSignal;
+  work(
+    binding: NativeBinding,
+    bytes: Buffer[],
+    signal: AbortSignal
+  ): Promise<T>;
+};
+
+/** Run one job on the addon, within one time limit. */
+async function runNative<T>(job: NativeJob<T>): Promise<T> {
+  const binding = loadNativeBinding();
+  const deadline = openDeadline(job.timeout, job.signal);
+  try {
+    deadline.signal.throwIfAborted();
+    const inputs = await deadline.race(Promise.all(job.inputs.map(openInput)));
+    return await deadline.race(
+      runReserved(inputs, deadline.signal, (bytes) =>
+        job.work(binding, bytes, deadline.signal)
+      )
+    );
+  } catch (error) {
+    throw explain(error);
+  } finally {
+    deadline.close();
+  }
+}
+
+export async function compressNative(
+  run: NativeRun
+): Promise<(Buffer & CompressResult) | CompressFileResult> {
+  const { options } = run;
+  const compressed = await runNative({
+    inputs: run.inputs,
+    timeout: run.timeout,
+    signal: options.signal,
+    async work(binding, bytes, signal) {
+      try {
+        return await compressBytes(binding, bytes, run, signal);
+      } catch (error) {
+        const count = /^COMPRESS_PDF_PAGES: (\d+)/.exec(
+          error instanceof Error ? error.message : ''
+        );
+        if (count && options.pages !== undefined) {
+          assertPagesWithin(options.pages, Number(count[1]));
+        }
+        throw error;
+      }
+    },
+  });
+  return finishResult(compressed, options, run.startTime);
+}
+
+export function analyzeNative(
+  file: PdfSource,
+  options: { pdfPassword?: string; timeout: number; signal?: AbortSignal }
+): Promise<NativeAnalysis> {
+  return runNative({
+    inputs: [file],
+    timeout: options.timeout,
+    signal: options.signal,
+    work: (binding, [bytes]) =>
+      binding.analyze(bytes, options.pdfPassword || undefined),
+  });
+}

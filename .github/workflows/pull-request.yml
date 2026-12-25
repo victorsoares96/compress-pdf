@@ -9,7 +9,7 @@ on:
 
 jobs:
   validate:
-    name: "Validate"
+    name: 'Validate'
     runs-on: ubuntu-latest
 
     steps:
@@ -18,15 +18,10 @@ jobs:
       - name: Use Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: "26.x"
+          node-version: '26.x'
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
-
-      - name: Install apt dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ghostscript
 
       - name: Linting
         run: yarn lint
@@ -37,6 +32,10 @@ jobs:
       - name: Build
         run: yarn build
 
+      # Without it the tests of the real addon are skipped.
+      - name: Build the native engine
+        run: yarn native:build
+
       - name: Unit Testing
         run: yarn test:coverage
 
@@ -46,13 +45,3 @@ jobs:
           token: ${{secrets.CODECOV_TOKEN}} # not required for public repos
           directory: coverage
           fail_ci_if_error: true
-
-      - id: publish
-        uses: JS-DevTools/npm-publish@v4
-        with:
-          token: ${{ secrets.NPM_TOKEN }}
-          dry-run: true
-
-      - if: steps.publish.outputs.type != 'none'
-        run: |
-          echo "Version changed: ${{ steps.publish.outputs.old-version }} => ${{ steps.publish.outputs.version }}"

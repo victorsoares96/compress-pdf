@@ -12,7 +12,7 @@ function pageNumber(text: string): number {
 }
 
 /**
- * Turn a page list into Ghostscript's PageList form.
+ * Turn a page list into its canonical form.
  * Pages are numbered from 1. `5-1` stays backwards.
  */
 export function parsePages(value: unknown): string {
@@ -63,6 +63,14 @@ function farthestPage(part: string): number {
   const start = Number(bounds[0]);
   const end = bounds.length === 1 ? start : Number(bounds[1]);
   return start > end ? start : end;
+}
+
+/** Highest page number in a canonical list, without expanding it. */
+export function farthestPageIn(list: string): number {
+  return list
+    .split(',')
+    .map(farthestPage)
+    .reduce((a, b) => Math.max(a, b), 0);
 }
 
 export function assertPagesWithin(list: string, count: number): void {

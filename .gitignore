@@ -125,6 +125,6 @@ dist
 .yarn/install-state.gz
 .pnp.*
 
-# Ghostscript Binaries
-bin/gs/*
-!bin/gs/.gitkeep
+# Native engine
+native/target/
+native/*.node

@@ -1,306 +1,210 @@
 # compress-pdf
 
-Compress PDF files with Ghostscript. Requires Node.js 20 or newer.
-
-## Installation
+Compress, join, and split PDF files in Node.js. The engine is written in Rust and comes with the package: no download during install, no other program to run, no temporary files.
 
 ```sh
 npm install compress-pdf
 ```
 
-The Ghostscript binary is downloaded during install.
+| PDF                             | Original | 0.7.0 (`legacy`) | 1.0.0               |
+| ------------------------------- | -------- | ---------------- | ------------------- |
+| Photo book, 292 pages           | 12.4 MB  | 4.3 MB in 5.4 s  | **2.5 MB in 0.3 s** |
+| Scanned maps, 14 pages          | 24.5 MB  | 5.2 MB in 5.3 s  | **5.0 MB in 2.1 s** |
+| Report with images, 24 pages    | 18.5 MB  | 3.8 MB in 3.8 s  | **3.7 MB in 1.3 s** |
+| Black and white scan, 618 pages | 20.7 MB  | 8.1 MB in 72 s   | **8.0 MB in 3.8 s** |
+
+Default settings, on the same desktop computer. PDFs with few images get little smaller, and 0.7.0 can compress them more.
+
+**Requirements:** Node.js 20 or newer, on Linux (glibc 2.31 or newer, or musl), macOS, or Windows, x64 or arm64.
+
+Coming from 0.7.0 or older? See [Moving from 0.7.0](#moving-from-070).
 
 ## Usage
 
 ```ts
 import { compress } from 'compress-pdf';
 
-const result = await compress('input.pdf', {
-  output: 'compressed.pdf',
-});
+// Write a file
+const result = await compress('input.pdf', { output: 'compressed.pdf' });
+console.log(result.originalSize, result.compressedSize);
+
+// Or get a Buffer
+const buffer = await compress('input.pdf');
 ```
 
-`result` includes:
+The input is a path, a `Buffer`, a `Uint8Array`, an `ArrayBuffer`, a Node.js stream, or a web stream. Both results have `originalSize`, `compressedSize`, `compressionRatio` (`0.65` means 35% smaller), and `duration` in milliseconds.
 
-- `originalSize` and `compressedSize`, in bytes
-- `compressionRatio`, `compressedSize / originalSize` (`0.65` means the file is 35% smaller)
-- `duration`, in milliseconds
-- `output`, the absolute path written
+| Function                         | What it does                                                                                 |
+| -------------------------------- | -------------------------------------------------------------------------------------------- |
+| `compress(input, options)`       | Compresses a PDF, or joins a list of PDFs.                                                   |
+| `compressStream(input, options)` | Same, but returns a Node.js stream. It starts after compression ends.                        |
+| `split(input, options)`          | Writes one compressed file per page.                                                         |
+| `analyze(input)`                 | Reports pages, images, highest image DPI, fonts, and kind (`scanned`, `vector`, or `mixed`). |
 
 ## Options
 
-| Option                           | Description                                                                                                                       |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `resolution`                     | `screen`, `ebook`, `printer`, `prepress`, `default`, or `auto`. Default: `ebook`.                                                 |
-| `compatibilityLevel`             | PDF version from `1.0` to `2.0`. Default: `1.4`. With `pdfa`, an omitted level becomes `1.4` for `1b` and `1.7` for `2b` or `3b`. |
-| `pdfa`                           | `1b`, `2b`, or `3b`. Writes PDF/A in the same pass and converts color to RGB.                                                     |
-| `imageQuality`                   | Image DPI from `1` to `600`. Default: `100`.                                                                                      |
-| `gsModule`                       | Path to the Ghostscript binary.                                                                                                   |
-| `pdfPassword`                    | Password for a protected PDF.                                                                                                     |
-| `removePasswordAfterCompression` | Drop password protection from the output.                                                                                         |
-| `timeout`                        | How long to wait for Ghostscript, in milliseconds. Default: `120000`.                                                             |
-| `signal`                         | `AbortSignal` that cancels Ghostscript.                                                                                           |
-| `returnOriginalIfLarger`         | Keep the original PDF when the output is not smaller. Default: `false`.                                                           |
-| `output`                         | Path to write. The return value is metadata plus that absolute path.                                                              |
-| `targetSize`                     | Max size in bytes. Tries up to 6 milder settings and returns the smallest if none fit.                                            |
-| `stripMetadata`                  | Clear title, author, subject, keywords, and creator. Default: `false`.                                                            |
-| `setMetadata`                    | Set `title`, `author`, `subject`, and `keywords`.                                                                                 |
-| `sanitize`                       | Clear document info, including the extra metadata block. Links, forms, and annotations stay. Default: `false`.                    |
-| `pages`                          | Pages to keep, from 1, such as `1-3,5`.                                                                                           |
+| Option                           | Default      | Description                                                                                                                           |
+| -------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolution`                     | `ebook`      | How hard to compress images. See [presets](#presets).                                                                                 |
+| `imageQuality`                   | `100`        | Image resolution in DPI, from `1` to `600`. Images are never enlarged. Black and white scans keep twice that, so text stays readable. |
+| `targetSize`                     |              | Maximum size in bytes. Tries up to 6 settings, each one stronger, and returns the first that fits, or the smallest.                   |
+| `returnOriginalIfLarger`         | `false`      | Returns the original when the result is not smaller.                                                                                  |
+| `output`                         |              | Path to write. Without it, you get a `Buffer`.                                                                                        |
+| `pages`                          | all          | Pages to keep, in output order, such as `1-3,5` or `5-1`.                                                                             |
+| `pdfPassword`                    |              | Opens a protected PDF. The output is protected with the same password.                                                                |
+| `removePasswordAfterCompression` | `false`      | Writes the output without a password.                                                                                                 |
+| `stripMetadata`                  | `false`      | Clears title, author, subject, keywords, and creator.                                                                                 |
+| `sanitize`                       | `false`      | Clears all document info, also producer, dates, and XMP. Links, forms, and annotations stay.                                          |
+| `setMetadata`                    |              | Sets `title`, `author`, `subject`, and `keywords`.                                                                                    |
+| `compatibilityLevel`             | as the input | PDF version, from `1.4` to `2.0`. When omitted, at least `1.5`.                                                                       |
+| `timeout`                        | `120000`     | How long to wait, in milliseconds. `0` means no limit.                                                                                |
+| `signal`                         |              | `AbortSignal` that stops the wait.                                                                                                    |
 
-## Recipes
+### Presets
 
-### Choose a preset
+| `resolution` | Use it for                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------------- |
+| `screen`     | The smallest file.                                                                           |
+| `ebook`      | Reading on screens.                                                                          |
+| `printer`    | Printing.                                                                                    |
+| `prepress`   | Almost no visible loss.                                                                      |
+| `default`    | Like `prepress`, and images keep their resolution.                                           |
+| `auto`       | Looks at the PDF: `screen` for scans, `printer` for text and drawings, `ebook` for the rest. |
 
-`analyze` reads the PDF. Pass `resolution: 'auto'` to compress with the preset that matches it.
+A preset sets the JPEG quality. All but `default` also reduce images to `imageQuality`, so raise it for printing.
 
-```ts
-import { analyze, compress } from 'compress-pdf';
-
-const info = await analyze('scan.pdf');
-await compress('scan.pdf', {
-  resolution: 'auto',
-  output: 'compressed.pdf',
-});
-```
-
-- `scanned`: images and almost no fonts (no fonts, or fewer than one font for every ten images). `auto` uses `screen`.
-- `vector`: fonts and no images. `auto` uses `printer`.
-- `mixed`: everything else. `auto` uses `ebook`.
-- `estimatedGain` is `0.6`, `0.3`, or `0.1`: a guess, not a measurement.
-- `auto` is never sent to Ghostscript. With `targetSize`, the search starts at that preset. Omitting `resolution` still uses `ebook`.
-
-### Merge files
-
-Several PDFs are joined in order into one `output`.
+## Examples
 
 ```ts
-await compress(['a.pdf', 'b.pdf'], { output: 'merged.pdf' });
-```
+import { compress, split } from 'compress-pdf';
 
-`pages`, `resolution: 'auto'`, and `returnOriginalIfLarger` need a single PDF. One password is used for every file.
+// Join
+await compress(['a.pdf', 'b.pdf'], { output: 'joined.pdf' });
 
-### Keep pages
+// One file per page. %d is the page number
+await split('input.pdf', { output: 'pages/page-%d.pdf' });
 
-`pages` keeps part of one PDF in the same compression pass.
-
-```ts
+// Good for paper
 await compress('input.pdf', {
-  pages: '1-3,5',
-  output: 'compressed.pdf',
+  resolution: 'printer',
+  imageQuality: 300,
+  output: 'print.pdf',
 });
-```
 
-`5-1` stays backwards. A page past the end is rejected.
+// Fit in 500 kB
+await compress('input.pdf', { targetSize: 500_000, output: 'small.pdf' });
 
-### Split
-
-`split` writes one compressed file per page. `concurrency` is from 1 to 8. The default is the CPU count, capped at 4.
-
-```ts
-import { split } from 'compress-pdf';
-
-const parts = await split('input.pdf', {
-  output: 'pages/page-%d.pdf',
-  pages: '2,1',
-});
-```
-
-`%d` becomes the source page number. A repeated page is rejected. If one page fails, the others stop and every file from this split is removed. A delete that is still busy is tried once more.
-
-### Fit a size
-
-`targetSize` tries milder settings until the file fits.
-
-```ts
-await compress('input.pdf', {
-  targetSize: 500_000,
-  output: 'compressed.pdf',
-});
-```
-
-It tries up to 6 times. If none fit, it returns the smallest. With `resolution: 'auto'`, the search starts from the preset `analyze` chose.
-
-### Metadata
-
-Clear or replace document info.
-
-```ts
+// Clear the document info and set a new title
 await compress('input.pdf', {
   sanitize: true,
-  setMetadata: { title: 'Report', author: 'Ada' },
-  output: 'compressed.pdf',
+  setMetadata: { title: 'Report' },
+  output: 'clean.pdf',
 });
 ```
 
-Ghostscript still writes its own producer and dates. With `stripMetadata` or `sanitize`, a field omitted from `setMetadata` is cleared. `sanitize` also clears the extra metadata block. Links, forms, and annotations stay.
+- **Join** keeps bookmarks, links, forms, and attachments, but not accessibility tags and page labels. It does not work with `pages`, `resolution: 'auto'`, or `returnOriginalIfLarger`.
+- **`pages`** drops bookmarks, accessibility tags, and page labels.
+- **`split`** also takes `concurrency`, from 1 to 8. If one page fails, no file is left behind.
 
-### Return a Buffer
+## Command line
 
-Without `output`, the return value is the compressed PDF as a `Buffer`.
-
-```ts
-import { writeFile } from 'node:fs/promises';
-import { compress } from 'compress-pdf';
-
-const buffer = await compress('input.pdf');
-await writeFile('compressed.pdf', buffer);
+```sh
+npx compress-pdf -f input.pdf -o output.pdf
+npx compress-pdf -f a.pdf -f b.pdf -o joined.pdf
+npx compress-pdf -f input.pdf -o page-%d.pdf --pages 1-3
+npx compress-pdf --batch ./scans -o ./compressed
+cat input.pdf | npx compress-pdf -f - -o - > output.pdf
 ```
 
-`buffer` is the native `ArrayBuffer` behind those bytes. The size fields are the same as an `output` result.
-
-### Streams
-
-`compress` accepts a `Uint8Array`, an `ArrayBuffer`, a Node.js stream, or a web stream. `compressStream` returns a Node.js stream of the finished PDF.
-
-```ts
-import { createReadStream } from 'node:fs';
-import { compressStream } from 'compress-pdf';
-
-const stream = await compressStream(createReadStream('input.pdf'));
-```
-
-The input is read to the end and stored in a temporary file before Ghostscript runs. `compressStream` starts only after Ghostscript finishes, rejects `output`, and deletes that file when the stream closes. With `returnOriginalIfLarger`, the stream can carry the original bytes. `split` reads a stream once and reuses that file for every page.
-
-## Errors
-
-- Failures throw `CompressPdfError`.
-- If the binary cannot be found, the message tells you to set `COMPRESS_PDF_BIN_PATH` or install Ghostscript manually.
-- `NaN` is rejected for `imageQuality` and `compatibilityLevel`.
-- An empty byte view or an empty stream is rejected.
-
-## CLI
-
-```
-npx compress-pdf --file input.pdf --output ./compressed.pdf
-
-Required:
-  -f, --file <path>             Repeat to join files in order. Use - for stdin
-  -o, --output <path>           Use %d to write one file per page, or - for stdout
-
-Options:
-  --batch <directory>           Compress each PDF in that folder, without joining
-  -r, --resolution <preset>     screen | ebook | printer | prepress | default | auto (default: ebook)
-  --pages <list>                Pages to keep, such as 1-3,5
-  --concurrency <n>             Pages at once when -o contains %d (1-8, default: CPU count, max 4)
-  --compatibilityLevel <n>      PDF compatibility level (default: 1.4)
-  --pdfa <level>                Write PDF/A in the same pass: 1b, 2b, or 3b
-  --imageQuality <n>            Image resolution in DPI, 1-600 (default: 100)
-  --gsModule <path>             Ghostscript binary, for example /usr/bin/gs
-  --pdfPassword <pass>          Password for a protected PDF. Prefer COMPRESS_PDF_PASSWORD
-  --removePasswordAfterCompression
-  --returnOriginalIfLarger      Keep the original PDF when compression is not smaller
-  --targetSize <bytes>          Try milder settings until the file fits
-  --stripMetadata               Clear title, author, subject, keywords, and creator
-  --sanitize                    Clear document info, including the extra metadata block
-  --title <text>                Set the compressed PDF title
-  --author <text>               Set the compressed PDF author
-  --subject <text>              Set the compressed PDF subject
-  --keywords <text>             Set the compressed PDF keywords
-  -h, --help
-```
-
-- An unknown flag exits with code 1 and prints the error plus the help text.
-- Repeating `-f` joins files in order. `-f -` reads stdin once.
-- An `-o` path that contains `%d` writes one file per page. `--concurrency` is accepted only in that case (1–8; default: CPU count, capped at 4).
-- `-o -` writes the PDF to stdout and the summary to stderr. A library `output` of `'-'` is still a file named `-`.
-- `--batch <directory>` compresses each PDF in that folder, not in subfolders, and does not join them. `-o` must be a different directory. One bad file does not stop the others. The command exits 1 if any file failed. `--batch` cannot be combined with `-f`, with `-o -`, or with `%d` in `-o`.
+Most options have a flag with the same name, such as `--targetSize 500000`. For metadata, use `--title`, `--author`, `--subject`, and `--keywords`. For a password, prefer the `COMPRESS_PDF_PASSWORD` variable: a flag stays in the shell history. Run `npx compress-pdf --help` for the full list. The exit code is `1` when something fails.
 
 ## HTTP adapters
 
-Express, Fastify, and Next.js each have a handler. Install only the framework the app already uses. Importing `compress-pdf` does not load them.
-
-- The request body is the PDF (`Content-Type: application/pdf`). The response is the compressed PDF, with `X-Original-Size`, `X-Compressed-Size`, and `X-Compression-Ratio`.
-- `output` is rejected. Cancelling the request aborts Ghostscript. A Ghostscript error returns 500 with the message, without a stack or a filesystem path.
-- Express uses the limit on `express.raw`. Fastify uses the route `bodyLimit`, or the limit passed to `Fastify()` when the route omits it. Next.js reads at most `bodyLimit` bytes and returns 413 past that. The Next.js default is 20 MiB.
-- Fastify registers an `application/pdf` parser when the app does not already have one. Another route in that app still receives 415 for `application/pdf`.
-- The Next.js handler is for the App Router. `output` is rejected before the body is read.
+Handlers for Express, Fastify, and the Next.js App Router. The request body is the PDF (`Content-Type: application/pdf`), and so is the response. They take the same options, except `output`.
 
 ```ts
+// Express
 import express from 'express';
 import { compressPdf } from 'compress-pdf/express';
 
 const app = express();
-
 app.post(
   '/compress',
   express.raw({ type: 'application/pdf', limit: '20mb' }),
-  compressPdf({ resolution: 'ebook' })
+  compressPdf()
 );
 ```
 
 ```ts
+// Fastify
 import Fastify from 'fastify';
 import { compressPdf } from 'compress-pdf/fastify';
 
 const app = Fastify();
-
-app.post(
-  '/compress',
-  compressPdf({ resolution: 'ebook', bodyLimit: 20 * 1024 * 1024 })
-);
+app.post('/compress', compressPdf({ bodyLimit: 20 * 1024 * 1024 }));
 ```
 
 ```ts
+// Next.js: app/compress/route.ts
 import { compressPdf } from 'compress-pdf/next';
 
-export const POST = compressPdf({ resolution: 'ebook' });
+export const POST = compressPdf({ bodyLimit: 20 * 1024 * 1024 });
 ```
 
-## Ghostscript
+The response has the headers `X-Original-Size`, `X-Compressed-Size`, and `X-Compression-Ratio`. An upload over the limit gets a 413, and a PDF that cannot be compressed gets a 500 with the reason. Without `bodyLimit`, Fastify uses the limit of the app, and Next.js uses 20 MiB.
 
-`npm install` downloads a Ghostscript binary for your operating system and extracts it to `bin/gs`.
+### High demand
 
-### Environment variables
+Other routes keep answering while PDFs are compressed. But one PDF already uses several CPU cores, so more at once means a longer wait, not more speed. The adapters do not limit how many wait, and each one keeps its body in memory. Set a limit before the body is read:
 
-| Variable                     | Effect                                                                                                                                                       |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `COMPRESS_PDF_SKIP_DOWNLOAD` | Set to `true` to skip the binary download during install.                                                                                                    |
-| `COMPRESS_PDF_BIN_PATH`      | Path to a Ghostscript binary to use instead.                                                                                                                 |
-| `COMPRESS_PDF_PASSWORD`      | PDF password when `pdfPassword` or `--pdfPassword` is omitted. The flag is stored in shell history, so prefer this variable. If both are set, the flag wins. |
+```ts
+import { availableParallelism } from 'node:os';
+import type { RequestHandler } from 'express';
 
-### Manual installation
+const max = availableParallelism() * 2;
+let active = 0;
 
-Install Ghostscript yourself and point `COMPRESS_PDF_BIN_PATH` at the `gs` binary.
-
-**Ubuntu**
-
-```sh
-sudo apt-get install ghostscript -y
+// app.post('/compress', limitActive, express.raw(...), compressPdf());
+export const limitActive: RequestHandler = (_req, res, next) => {
+  if (active >= max) {
+    res.set('Retry-After', '2').status(503).end();
+    return;
+  }
+  active += 1;
+  res.once('close', () => {
+    active -= 1;
+  });
+  next();
+};
 ```
 
-**macOS**
+As an example, with 4 CPUs and this limit, an API handled about 8 reports of 20 photos (5.7 MB) per second, with a peak of 234 MB. Do not use a short `timeout` for this: a PDF that has started is compressed to the end, even if nobody waits for it. When the answer can wait, use a job queue.
 
-```sh
-brew install ghostscript
-```
+## Errors and limits
 
-**Windows (Chocolatey)**
+- Failures throw `CompressPdfError`, also for a missing or wrong password.
+- A damaged PDF is repaired only when nothing is missing. Otherwise it is rejected, so no page is lost without notice.
+- A digital signature is not valid after compression, because the file changes.
+- Text and drawings are not rewritten. Lab, DeviceN, and JPEG 2000 images, and images with 2, 4, or 16 bits per sample, stay as they are.
+- A call uses 1.5 to 3 times the size of its input in memory, plus up to 256 MB for open images.
 
-```sh
-choco install ghostscript
-```
+| Variable                        | Effect                                                                                                                                                 |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `COMPRESS_PDF_PASSWORD`         | PDF password for the command line. `--pdfPassword` wins over it.                                                                                       |
+| `COMPRESS_PDF_NATIVE_MEMORY_MB` | Memory shared by the compressions running at once, counted as 3 times each input. The others wait. It is not a limit for the process. Default: `1024`. |
+| `COMPRESS_PDF_NATIVE_PATH`      | A `.node` file to use instead of the one in the package.                                                                                               |
 
-or [download](https://ghostscript.com/releases/gsdnld.html) the Ghostscript `.exe` installer.
+## Moving from 0.7.0
 
-### Docker
+Version 0.7.0 was the last one that ran Ghostscript. To stay on it, use the `legacy` tag: `npm install compress-pdf@legacy`.
 
-The package install downloads the binary. A Node image does not need a Ghostscript package:
-
-```dockerfile
-RUN npm install compress-pdf
-```
-
-To use the system binary instead:
-
-```dockerfile
-RUN apt-get update && apt-get install -y ghostscript
-ENV COMPRESS_PDF_SKIP_DOWNLOAD=true
-RUN npm install compress-pdf
-```
-
-Scripts are in the [examples folder](https://github.com/victorsoares96/compress-pdf/tree/master/examples).
+- `gsModule`, `getBinPath`, `COMPRESS_PDF_BIN_PATH`, and `COMPRESS_PDF_SKIP_DOWNLOAD` are gone. Remove them.
+- `pdfa` is gone, and passing it is an error. To write PDF/A, use 0.7.0.
+- `compatibilityLevel` was `1.4` by default. Now the version of the input is kept, at least `1.5`.
+- Missing fonts are not added to the PDF.
+- A PDF with few images can come out larger than with 0.7.0. Form fields, which 0.7.0 could remove, are kept.
+- Error messages are different.
 
 ## License
 
-This project is under the MIT license. See [LICENSE](https://github.com/victorsoares96/compress-pdf/blob/master/LICENSE).
+[MIT](https://github.com/victorsoares96/compress-pdf/blob/master/LICENSE). More scripts are in the [examples folder](https://github.com/victorsoares96/compress-pdf/tree/master/examples).

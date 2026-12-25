@@ -4,33 +4,49 @@ on:
   release:
     types: [published]
 
-jobs:
-  publish:
-    name: Publish
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+jobs:
+  # Fail in seconds, not after building for every platform.
+  check:
+    name: Check
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 24.x
-        uses: actions/setup-node@v7
+      - name: Check that the release tag is the version in package.json
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: test "$TAG" = "v$(node -p 'require("./package.json").version')"
+
+  native:
+    name: Native
+    needs: check
+    uses: ./.github/workflows/native.yml
+
+  # Needs no token: npm trusts this file. That is set in the package settings
+  # on npmjs.com, under Trusted Publisher, by the name `publish.yml`.
+  publish:
+    name: Publish
+    needs: native
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/setup-node@v7
         with:
-          node-version: "26.x"
+          node-version: '26.x'
+          registry-url: 'https://registry.npmjs.org'
 
-      - name: Install dependencies
-        run: yarn --frozen-lockfile
-
-      - name: Build
-        run: yarn build
-
-      - name: Post Build
-        run : yarn ci-postbuild
-
-      - id: publish
-        uses: JS-DevTools/npm-publish@v4
+      - uses: actions/download-artifact@v8
         with:
-          token: ${{ secrets.NPM_TOKEN }}
+          name: npm-package
 
-      - if: steps.publish.outputs.type != 'none'
-        run: |
-          echo "Version changed: ${{ steps.publish.outputs.old-version }} => ${{ steps.publish.outputs.version }}"
+      # The same file that was installed and tested on every system.
+      - name: Publish
+        env:
+          TAG: ${{ github.event.release.prerelease && 'beta' || 'latest' }}
+        run: npm publish ./compress-pdf.tgz --ignore-scripts --tag "$TAG"

@@ -13,5 +13,4 @@ export default defineConfig({
   format: ['cjs', 'esm'],
   dts: true,
   shims: true,
-  onSuccess: 'npm run copy-json-files-to-dist',
 });

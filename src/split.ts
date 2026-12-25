@@ -1,10 +1,10 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { pdfPageCount } from './analyze';
+import analyze from './analyze';
 import compress from './compress';
 import { assertPagesWithin, expandPages, parsePages } from './pages';
-import { holdPdf } from './pdf-source';
+import { bytesFrom } from './pdf-source';
 import {
   CompressPdfError,
   type Options,
@@ -47,8 +47,7 @@ function afterThisTurn(): Promise<void> {
 }
 
 /**
- * Delete a page file. Right after Ghostscript is killed the handle can
- * still be open, so a busy delete is tried once more on the next turn.
+ * Delete a page file. Right after an abort the handle can still be open, so a busy delete is tried once more on the next turn.
  */
 async function unlinkPage(filePath: string): Promise<void> {
   const busy = await fs.promises.unlink(filePath).then(
@@ -100,8 +99,7 @@ type PagePool = {
 };
 
 /**
- * One controller for every page. Aborting it stops the Ghostscript
- * runs still in flight. A caller signal aborts this pool too.
+ * One controller for every page. Aborting it ends the runs still in flight. A caller signal aborts this pool too.
  */
 function openPool(user?: AbortSignal): PagePool {
   const controller = new AbortController();
@@ -139,13 +137,13 @@ function openPool(user?: AbortSignal): PagePool {
 }
 
 /**
- * Compress each page on its own Ghostscript run.
+ * Compress each page on its own.
  * At most `concurrency` runs share the machine. `files` stays in
  * the requested page order. The first failure aborts the rest
  * and deletes every file this split started.
  */
 async function compressPages(input: {
-  filePath: string;
+  bytes: Buffer;
   numbers: readonly number[];
   pattern: string;
   shared: Options;
@@ -159,7 +157,7 @@ async function compressPages(input: {
   const pool = openPool(input.signal);
 
   const worker = async (): Promise<void> => {
-    // A worker waits on Ghostscript, then takes the next page.
+    // A worker waits for its page, then takes the next one.
     /* eslint-disable no-await-in-loop */
     for (;;) {
       if (failure !== undefined || pool.signal.aborted) return;
@@ -174,7 +172,7 @@ async function compressPages(input: {
       started.push(destination);
       if (failure !== undefined || pool.signal.aborted) return;
       try {
-        await compress(input.filePath, {
+        await compress(input.bytes, {
           ...input.shared,
           pages: String(page),
           output: destination,
@@ -208,8 +206,8 @@ async function compressPages(input: {
     if (failure instanceof Error) throw failure;
     throw new CompressPdfError(
       pool.signal.aborted
-        ? 'Ghostscript compression was aborted.'
-        : 'Ghostscript failed to compress the PDF.'
+        ? 'Compression was aborted.'
+        : 'Failed to process the PDF.'
     );
   }
 
@@ -235,48 +233,43 @@ async function split(
   }
   assertConcurrency(options.concurrency);
   if (options.signal?.aborted) {
-    throw new CompressPdfError('Ghostscript compression was aborted.');
+    throw new CompressPdfError('Compression was aborted.');
   }
 
   const pageList =
     options.pages !== undefined ? parsePages(options.pages) : undefined;
-  const held = await holdPdf(file);
-  try {
-    const count = await pdfPageCount(held.filePath, {
-      gsModule: options.gsModule,
-      pdfPassword: options.pdfPassword,
-      timeout: options.timeout,
-      signal: options.signal,
-    });
-    if (pageList !== undefined) {
-      assertPagesWithin(pageList, count);
-    }
-    const numbers = pageList
-      ? expandPages(pageList)
-      : Array.from({ length: count }, (_item, index) => index + 1);
-    if (numbers.length === 0) {
-      throw new CompressPdfError('the PDF has no pages');
-    }
-    assertDistinctPages(numbers);
-
-    const files = await compressPages({
-      filePath: held.filePath,
-      numbers,
-      pattern,
-      shared: withoutSplitFields(options),
-      concurrency: options.concurrency ?? defaultConcurrency(),
-      signal: options.signal,
-    });
-
-    return {
-      files,
-      duration: Date.now() - startTime,
-    };
-  } finally {
-    if (held.temp) {
-      await fs.promises.unlink(held.filePath).catch(() => undefined);
-    }
+  if (typeof file === 'string' && !fs.existsSync(file)) {
+    throw new CompressPdfError(`File not found: ${file}`);
   }
+  const bytes =
+    typeof file === 'string'
+      ? await fs.promises.readFile(file)
+      : await bytesFrom(file);
+  const { pages: count } = await analyze(bytes, {
+    pdfPassword: options.pdfPassword,
+    timeout: options.timeout,
+    signal: options.signal,
+  });
+  if (pageList !== undefined) {
+    assertPagesWithin(pageList, count);
+  }
+  const numbers = pageList
+    ? expandPages(pageList)
+    : Array.from({ length: count }, (_item, index) => index + 1);
+  if (numbers.length === 0) {
+    throw new CompressPdfError('the PDF has no pages');
+  }
+  assertDistinctPages(numbers);
+
+  const files = await compressPages({
+    bytes,
+    numbers,
+    pattern,
+    shared: withoutSplitFields(options),
+    concurrency: options.concurrency ?? defaultConcurrency(),
+    signal: options.signal,
+  });
+  return { files, duration: Date.now() - startTime };
 }
 
 export default split;

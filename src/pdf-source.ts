@@ -1,22 +1,7 @@
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-import { randomUUID } from 'crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { buffer as readToBuffer } from 'node:stream/consumers';
 import { CompressPdfError, type PdfSource } from './types';
-
-/**
- * A PDF kept where Ghostscript can read it.
- * `temp` files belong to the caller and must be deleted.
- */
-export type HeldPdf = {
-  filePath: string;
-  temp: boolean;
-  size: number;
-  bytes?: Buffer;
-};
 
 function isByteSource(
   value: unknown
@@ -68,7 +53,10 @@ export function listSources(
   return [...file];
 }
 
-async function bytesFrom(source: Exclude<PdfSource, string>): Promise<Buffer> {
+/** The bytes of any input that is not a path. A stream is read to its end. */
+export async function bytesFrom(
+  source: Exclude<PdfSource, string>
+): Promise<Buffer> {
   if (Buffer.isBuffer(source)) return source;
   if (source instanceof Uint8Array) {
     if (source.byteLength === 0) {
@@ -89,29 +77,4 @@ async function bytesFrom(source: Exclude<PdfSource, string>): Promise<Buffer> {
     throw new CompressPdfError('the PDF is empty');
   }
   return bytes;
-}
-
-/**
- * Turn any accepted input into a file path.
- * Streams and byte views are written to a temporary file first.
- */
-export async function holdPdf(source: PdfSource): Promise<HeldPdf> {
-  if (typeof source === 'string') {
-    if (!fs.existsSync(source)) {
-      throw new CompressPdfError(`File not found: ${source}`);
-    }
-    const filePath = path.resolve(source);
-    const { size } = await fs.promises.stat(filePath);
-    return { filePath, temp: false, size };
-  }
-
-  const bytes = await bytesFrom(source);
-  const filePath = path.resolve(os.tmpdir(), `compress-pdf-${randomUUID()}`);
-  try {
-    await fs.promises.writeFile(filePath, bytes);
-  } catch (error) {
-    await fs.promises.unlink(filePath).catch(() => undefined);
-    throw error;
-  }
-  return { filePath, temp: true, size: bytes.length, bytes };
 }

@@ -3,7 +3,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 
 /**
  * Where a PDF can come from.
- * A stream is read to the end before Ghostscript runs.
+ * A stream is read to the end before compression starts.
  */
 export type PdfSource =
   | string
@@ -24,7 +24,7 @@ export const VALID_RESOLUTIONS = [
 export type Resolution = (typeof VALID_RESOLUTIONS)[number];
 
 /**
- * `auto` is not a Ghostscript preset. `compress` turns it into
+ * `auto` is not a preset. `compress` turns it into
  * `screen`, `ebook`, or `printer` after `analyze`.
  */
 export type ResolutionSetting = Resolution | 'auto';
@@ -46,7 +46,6 @@ export type PdfAnalysis = {
 };
 
 export type AnalyzeOptions = {
-  gsModule?: string;
   pdfPassword?: string;
   timeout?: number;
   signal?: AbortSignal;
@@ -63,93 +62,68 @@ export type PdfMetadata = {
   keywords?: string;
 };
 
-/**
- * PDF/A level Ghostscript can write. Only conformance `b` exists here.
- */
-export type PdfaLevel = '1b' | '2b' | '3b';
-
 export type Options = {
   /**
-   * PDF compatibility level from 1.0 to 2.0. Default is `1.4`.
-   * When `pdfa` is set and this is omitted, `1b` uses `1.4` and
-   * `2b` / `3b` use `1.7`. A value that does not match `pdfa` is rejected.
+   * PDF version of the output, from 1.4 to 2.0. By default the version of the
+   * input is kept, and is at least 1.5. A version older than the features the
+   * file uses is rejected. Under 1.5 the file is a little larger.
    */
   compatibilityLevel?: number;
   /**
-   * Write a PDF/A file in the same Ghostscript pass. Omitted by default.
-   * `1b` is PDF 1.4. `2b` and `3b` are PDF 1.7. Color is converted to RGB.
-   * Features that cannot be kept are dropped. Ghostscript's own producer,
-   * dates, and PDF/A identification block stay.
-   */
-  pdfa?: PdfaLevel;
-  /**
-   * Can be
+   * How hard to compress images. Default is `ebook`.
    *
-   * `screen` selects low-resolution output similar to the Acrobat Distiller (up to version X) "Screen Optimized" setting.
-   *
-   * `ebook` selects medium-resolution output similar to the Acrobat Distiller (up to version X) "eBook" setting.
-   *
-   * `printer` selects output similar to the Acrobat Distiller "Print Optimized" (up to version X) setting.
-   *
-   * `prepress` selects output similar to Acrobat Distiller "Prepress Optimized" (up to version X) setting.
-   *
-   * `default` selects output intended to be useful across a wide variety of uses, possibly at the expense of a larger output file.
-   *
-   * Default is `ebook`.
-   *
-   * `auto` looks at the PDF and picks `screen` (scanned), `ebook` (mixed),
-   * or `printer` (vector). It is never sent to Ghostscript.
+   * - `screen`: smallest file.
+   * - `ebook`: good on screens.
+   * - `printer`: good on paper.
+   * - `prepress`: almost no visible loss.
+   * - `default`: like `prepress`, and images keep their resolution.
+   * - `auto`: looks at the PDF and picks `screen` (scanned), `ebook` (mixed),
+   *   or `printer` (vector).
    */
   resolution?: ResolutionSetting;
   /**
-   * Set quality of pdf images (DPI).
-   * Must be between 1 and 600.
-   * Default is `100`
+   * Resolution of images, in DPI, from 1 to 600. Default is `100`.
+   * Images are never enlarged. Black and white scans keep twice this
+   * resolution, so text stays readable.
    */
   imageQuality?: number;
-  /**
-   * The path for ghostscript binary directory.
-   *
-   * `You can download binaries in releases section inside any version of this repository.`
-   */
-  gsModule?: string;
   /**
    * The pdf password
    */
   pdfPassword?: string;
   /**
-   * Remove password of a protected pdf, after compression
+   * Write the PDF without its password. Otherwise the output is protected
+   * with `pdfPassword`: AES-256, or AES-128 with a `compatibilityLevel`
+   * under 1.7.
    */
   removePasswordAfterCompression?: boolean;
   /**
-   * How long to wait for Ghostscript, in milliseconds.
-   * Default is 120000 (2 minutes).
+   * How long to wait, in milliseconds. Default is 120000 (2 minutes).
+   * 0 means no limit.
    */
   timeout?: number;
   /**
-   * Cancels the Ghostscript process when aborted.
+   * Stops waiting when aborted. A file already being compressed keeps its
+   * thread until it ends.
    */
   signal?: AbortSignal;
   /**
-   * When true, return the original PDF if Ghostscript output is larger
-   * than or equal to the input. Default is `false`.
+   * When true, return the original PDF if the output is larger than or
+   * equal to the input. Default is `false`.
    */
   returnOriginalIfLarger?: boolean;
   /**
    * Write the compressed PDF to this path instead of returning the bytes.
-   * Ghostscript writes directly to the file so the result is not loaded
-   * into memory.
    */
   output?: string;
   /**
-   * Maximum compressed size in bytes. When set, tries up to 6 preset/DPI
-   * combinations and returns the first result that fits, or the smallest
+   * Maximum compressed size in bytes. When set, tries up to 6 settings and returns the first result that fits, or the smallest
    * attempt if none fit.
    */
   targetSize?: number;
   /**
    * Clear title, author, subject, keywords, and creator on the compressed PDF.
-   * Default is `false`. Ghostscript still writes its own producer and dates.
+   * Default is `false`. Producer and dates stay.
    */
   stripMetadata?: boolean;
   /**
@@ -158,8 +132,8 @@ export type Options = {
    */
   setMetadata?: PdfMetadata;
   /**
-   * Clear document info, including the extra metadata block Ghostscript
-   * rebuilds from that info. Does not remove links, forms, or annotations.
+   * Clear all document info, including producer, dates and XMP metadata.
+   * Does not remove links, forms, or annotations.
    * Default is `false`.
    */
   sanitize?: boolean;
@@ -205,8 +179,8 @@ export type CompressFileResult = CompressResult & {
 };
 
 /**
- * Options for `split`. `concurrency` is how many pages Ghostscript
- * compresses at once. Omitted means the CPU count, capped at 4.
+ * Options for `split`. `concurrency` is how many pages are
+ * compressed at once. Omitted means the CPU count, capped at 4.
  * An explicit value must be from 1 to 8. `1` runs one page at a time.
  */
 export type SplitOptions = Options & {
